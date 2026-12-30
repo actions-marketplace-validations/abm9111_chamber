@@ -23,7 +23,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # Must satisfy package.json engines (>=23.6). Node's native type
           # stripping is what lets src/*.ts run without a build step.
@@ -36,14 +38,22 @@ jobs:
       # embedder. Without numpy/onnxruntime the gate degrades, the rewording
       # commits, and the test fails for a missing interpreter rather than a
       # broken gate. The model is committed; only the runtime is not.
-      - run: python3 -m pip install --quiet --break-system-packages numpy onnxruntime tokenizers
+      #
+      # Installed from a hash-pinned file, not by name: three unpinned packages
+      # (and everything they pull in) were being fetched fresh on every run, and
+      # these are the packages that execute inside the embedder the gates call.
+      # --require-hashes makes pip refuse any file whose SHA-256 is not listed in
+      # scripts/requirements-embed.txt, and refuse an unpinned dependency.
+      - run: python3 -m pip install --quiet --break-system-packages --require-hashes -r scripts/requirements-embed.txt
       - run: npm run test
 
   lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - run: npm ci
@@ -55,7 +65,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - run: npm ci
@@ -65,7 +77,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - run: npm ci
@@ -81,7 +95,8 @@ jobs:
       # an escape — so a runner missing these packages fails the build for a
       # missing dependency while looking like a security regression. The model
       # itself is committed under models/minilm/; only the runtime is absent.
-      - run: python3 -m pip install --quiet --break-system-packages numpy onnxruntime tokenizers
+      # Hash-pinned for the same reason as in the `test` job.
+      - run: python3 -m pip install --quiet --break-system-packages --require-hashes -r scripts/requirements-embed.txt
       - run: python3 scripts/embed_minilm.py "smoke" > /dev/null && echo "embedder OK"
       # Runs every probe and fails if any of them fails. This chained with `;`
       # until 2026-08-05, so the suite's exit status was only the last probe's
@@ -106,18 +121,183 @@ jobs:
       # what the tool does is worse than no demo, so a failure is a red build.
       - run: npm run demos
 
+  # The plugin starts Chamber through plugin/launch.mjs because a bare `npx` is
+  # an npx.cmd shim on native Windows, which Claude Code cannot spawn
+  # (anthropics/claude-code#68221). Nothing else in this file runs on Windows,
+  # and the launcher's unit tests cannot say whether Claude Code can start it.
+  # This job installs Claude Code, adds this checkout as a marketplace,
+  # installs and configures the plugin with a notes folder whose path has a
+  # space, and requires `claude mcp list` to show the server Connected.
+  #
+  # It must not pass on a Chamber that was already on the runner or linked in.
+  # npm's prefix, cache and user config are fresh directories. Claude Code runs
+  # outside the checkout: inside it, `npx -y @bu7umaid/chamber@x` finds the
+  # project's own name, unpacks nothing and runs whatever `chamber` it finds
+  # (measured on a machine with a linked checkout: that one, at another version).
+  # The last step reads the version out of the package npx unpacked and requires
+  # a real directory at the version plugin.json pins.
+  #
+  # Not a required check: main has no branch protection and no rulesets
+  # (checked 2026-10-25), so nothing here is required until someone adds that.
+  plugin-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Fresh npm and Claude Code directories
+        run: |
+          set -euo pipefail
+          for dir in npm-prefix npm-cache claude-config work; do
+            mkdir -p "$RUNNER_TEMP/$dir"
+          done
+          : > "$RUNNER_TEMP/npmrc"
+          {
+            echo "NPM_CONFIG_PREFIX=$(cygpath -w "$RUNNER_TEMP/npm-prefix")"
+            echo "NPM_CONFIG_CACHE=$(cygpath -w "$RUNNER_TEMP/npm-cache")"
+            echo "NPM_CONFIG_USERCONFIG=$(cygpath -w "$RUNNER_TEMP/npmrc")"
+            echo "CLAUDE_CONFIG_DIR=$(cygpath -w "$RUNNER_TEMP/claude-config")"
+          } >> "$GITHUB_ENV"
+          cygpath -w "$RUNNER_TEMP/npm-prefix" >> "$GITHUB_PATH"
+      # Pinned to the release the plugin's behaviour was measured on
+      # (2026-10-25). Moving it is a decision, not drift.
+      - run: npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@2.1.310
+      - run: claude --version
+      - name: Add the marketplace, install the plugin, set a notes folder with a space in its name
+        working-directory: ${{ runner.temp }}/work
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/my notes"
+          mkdir -p "$notes/sub dir" "$notes/.obsidian"
+          echo 'The budget is 240k.' > "$notes/a.md"
+          claude plugin marketplace add "$GITHUB_WORKSPACE"
+          claude plugin install chamber@chamber
+          node -p "JSON.stringify({ notes: process.argv[1], exclude: '.obsidian,sub dir' })" "$(cygpath -w "$notes")" \
+            | claude plugin configure chamber@chamber --values-stdin
+      - name: Claude Code starts the server through the launcher
+        working-directory: ${{ runner.temp }}/work
+        run: |
+          set -euo pipefail
+          claude mcp list | tr -d '\r' | tee "$RUNNER_TEMP/mcp-list.txt"
+          line=$(grep '^plugin:chamber:chamber:' "$RUNNER_TEMP/mcp-list.txt")
+          case "$line" in
+            *launch.mjs*Connected) echo "connected through launch.mjs" ;;
+            *) echo "the plugin's server is not Connected through launch.mjs: $line" >&2; exit 1 ;;
+          esac
+      - name: What ran is the published package at the version plugin.json pins
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          pin=$(node -p "require('./plugin/.claude-plugin/plugin.json').mcpServers.chamber.args[1]")
+          version=${pin##*@}
+          echo "plugin.json pins $pin"
+          found=0
+          for pkg in "$RUNNER_TEMP"/npm-cache/_npx/*/node_modules/@bu7umaid/chamber; do
+            node -e "
+              const fs = require('fs');
+              const path = require('path');
+              const [dir, want] = process.argv.slice(1);
+              const stat = fs.lstatSync(dir);
+              if (!stat.isDirectory() || stat.isSymbolicLink()) { console.error('not a real directory: ' + dir); process.exit(1); }
+              const got = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version;
+              if (got !== want) { console.error(dir + ' is ' + got + ', plugin.json pins ' + want); process.exit(1); }
+              console.log(dir + ' is ' + got);
+            " "$(cygpath -w "$pkg")" "$version"
+            found=$((found + 1))
+          done
+          [ "$found" -ge 1 ] || { echo "npx unpacked no @bu7umaid/chamber into the fresh cache" >&2; exit 1; }
+          [ ! -e "$RUNNER_TEMP/npm-prefix/node_modules/@bu7umaid" ] || { echo "a global @bu7umaid package exists in the fresh prefix" >&2; exit 1; }
+
+  # `npm audit` reads package-lock.json, so it covers the toolchain that
+  # `npm ci` installs (eslint, typescript, the Slack and Discord gateways).
+  # Runtime dependencies are deliberately empty, which is why this is a
+  # separate job from the image scan below: the two see different things.
+  # A new advisory published against an unchanged lockfile turns this red by
+  # itself. That is the job working, not flaking: fix it with `npm audit fix`.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npm audit --audit-level=high
+
+  # Secret scan over the whole history, not the diff. A credential removed in a
+  # later commit is still in every clone, so the scan has to read what a clone
+  # reads. gitleaks reads .gitleaksignore from the repository root.
+  #
+  # The gitleaks binary is downloaded and checked against a SHA-256 that is
+  # written here, instead of using gitleaks/gitleaks-action. As of v3.0.0 that
+  # action scans only the commit range of the event (`--no-merges --first-parent
+  # base^..head`), not the history, and fetches gitleaks 8.24.3 at run time with
+  # no checksum. Neither is a scan of what a clone contains.
+  #
+  # To move to a newer gitleaks: download gitleaks_<version>_linux_x64.tar.gz and
+  # gitleaks_<version>_checksums.txt from the release, confirm the tarball's hash
+  # against that file, then update both values below together.
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks 8.30.1
+        env:
+          GITLEAKS_VERSION: '8.30.1'
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check --strict -
+          mkdir -p "$RUNNER_TEMP/gitleaks-bin"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
+          echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
+      - run: gitleaks version
+      # --exit-code 2 is gitleaks' own "leaks found"; 1 is "the tool failed".
+      # Both fail the job. Output is redacted: a CI log is not a safe place for
+      # the value that was just found.
+      - run: gitleaks git --redact --no-banner --verbose --exit-code 2 .
+
   # The image was the one part of this project nothing scanned. npm audit and
   # Dependabot read package.json, and runtime dependencies here are
   # deliberately empty -- so both reported a clean project while the base
   # carried 62 HIGH/CRITICAL CVEs. A dependency gate that cannot see the
   # operating system is not an image gate.
   image:
+    name: image (${{ matrix.name }})
     runs-on: ubuntu-latest
+    strategy:
+      # Both images are always scanned: a red first image must not hide what is
+      # in the second.
+      fail-fast: false
+      matrix:
+        include:
+          # The stdio MCP image that directory checkers build and start.
+          - name: stdio
+            dockerfile: Dockerfile
+          # The HTTP runtime image.
+          - name: deploy
+            dockerfile: deploy/Dockerfile
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      # Built locally and never pushed: the point is to scan what this
+        with:
+          persist-credentials: false
+      # Built locally and never pushed: the point is to scan what each
       # Dockerfile produces, not what a registry happens to hold.
-      - run: docker build -f deploy/Dockerfile -t chamber:ci .
+      - run: docker build -f "${{ matrix.dockerfile }}" -t "chamber:ci-${{ matrix.name }}" .
       # --ignore-unfixed is the whole policy, and it is a tradeoff worth naming.
       # The base carries 56 HIGH/CRITICAL with NO fix available upstream,
       # including 4 CRITICAL (zlib's is marked will_not_fix). Failing on those
@@ -133,7 +313,7 @@ jobs:
       # newly actionable appeared, not that the baseline drifted.
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: chamber:ci
+          image-ref: chamber:ci-${{ matrix.name }}
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: '1'
@@ -144,14 +324,14 @@ jobs:
       - if: always()
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: chamber:ci
+          image-ref: chamber:ci-${{ matrix.name }}
           severity: HIGH,CRITICAL
           # The inverse of the gate above: everything, fix or no fix. exit-code
           # 0 because this step reports, it does not judge.
           ignore-unfixed: false
           exit-code: '0'
           format: table
-          output: unfixed.txt
+          output: unfixed-${{ matrix.name }}.txt
       - if: always()
         run: |
           # A report step that publishes nothing still exits 0: `cat` of an
@@ -159,17 +339,17 @@ jobs:
           # failure would ever point at. So the step asserts its own output
           # exists and is non-empty -- without this, "the unfixable set stays
           # visible" is a claim the workflow never checks.
-          if [ ! -s unfixed.txt ]; then
-            echo "trivy wrote no report to unfixed.txt -- the image summary would have been empty" >&2
+          if [ ! -s unfixed-${{ matrix.name }}.txt ]; then
+            echo "trivy wrote no report to unfixed-${{ matrix.name }}.txt -- the image summary would have been empty" >&2
             exit 1
           fi
           {
-            echo '### Image CVEs, including those with no fix available'
+            echo "### Image CVEs (${{ matrix.name }}), including those with no fix available"
             echo
-            echo 'The `image` job blocks only on CVEs with a fix. This is the'
+            echo "The \`image\` job blocks only on CVEs with a fix. This is the"
             echo 'full HIGH/CRITICAL set, unfixable included.'
             echo
             echo '```'
-            cat unfixed.txt
+            cat unfixed-${{ matrix.name }}.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

@@ -1,8 +1,8 @@
 {
   "name": "@bu7umaid/chamber",
-  "version": "0.1.5",
+  "version": "0.2.2",
   "type": "module",
-  "description": "Ask questions about your own notes and get answers that cite their sources \u2014 then get told when a source changed underneath a conclusion. Local-first CLI + MCP server, zero runtime dependencies.",
+  "description": "Checks that the numbers, capitalised names, and file names in a claim occur in the indexed note. Local, no model. It does not judge meaning. Zero runtime dependencies.",
   "license": "MIT",
   "mcpName": "io.github.abm9111/chamber",
   "repository": {
@@ -24,7 +24,14 @@
     "rag",
     "sqlite",
     "knowledge-management",
-    "drift-detection"
+    "drift-detection",
+    "claude",
+    "claude-code",
+    "ai-agents",
+    "hallucination",
+    "fact-checking",
+    "grounding",
+    "verification"
   ],
   "bin": {
     "chamber": "bin/chamber.js"
@@ -37,6 +44,7 @@
     "scripts/",
     "deploy/",
     "docs/KNOWN_LIMITATIONS.md",
+    "CHANGELOG.md",
     "fixtures/demo/"
   ],
   "scripts": {
@@ -47,7 +55,7 @@
     "test:approvals": "node --experimental-strip-types tests/harness.ts --suite=approvals",
     "test:audit": "node --experimental-strip-types tests/harness.ts --suite=audit",
     "demos": "rc=0; for f in demos/*.ts; do node --experimental-strip-types \"$f\" || rc=1; done; exit $rc",
-    "probes": "rc=0; node --experimental-strip-types probes/gate_audit.ts || rc=1; node --experimental-strip-types probes/pin_bypass.ts || rc=1; node --experimental-strip-types probes/verify_partial_drift.ts || rc=1; node --experimental-strip-types probes/verify_relocation_exit.ts || rc=1; node --experimental-strip-types probes/backtest_orphan_sweep.ts || rc=1; node --experimental-strip-types probes/debt_paraphrase.ts || rc=1; node --experimental-strip-types probes/harness_declaration_guards.ts || rc=1; CHAMBER_SANDBOX_REQUIRED=1 node --experimental-strip-types probes/sandbox_escape.ts || rc=1; exit $rc",
+    "probes": "rc=0; node --experimental-strip-types probes/gate_audit.ts || rc=1; node --experimental-strip-types probes/pin_bypass.ts || rc=1; node --experimental-strip-types probes/verify_partial_drift.ts || rc=1; node --experimental-strip-types probes/verify_relocation_exit.ts || rc=1; node --experimental-strip-types probes/backtest_orphan_sweep.ts || rc=1; node --experimental-strip-types probes/debt_paraphrase.ts || rc=1; node --experimental-strip-types probes/claim_support.ts || rc=1; node --experimental-strip-types probes/check_declared_notes.ts || rc=1; node --experimental-strip-types probes/harness_declaration_guards.ts || rc=1; node --experimental-strip-types probes/minilm_session.ts || rc=1; CHAMBER_SANDBOX_REQUIRED=1 node --experimental-strip-types probes/sandbox_escape.ts || rc=1; exit $rc",
     "cli": "node --experimental-strip-types src/cli.ts",
     "turn": "node --experimental-strip-types src/cli.ts turn",
     "status": "node --experimental-strip-types src/cli.ts status",
@@ -60,7 +68,7 @@
     "serve": "node --experimental-strip-types src/server.ts",
     "gateway:slack": "node --experimental-strip-types src/slack_runner.ts",
     "gateway:discord": "node --experimental-strip-types src/discord_runner.ts",
-    "lint": "eslint src tests probes demos scripts",
+    "lint": "eslint src tests probes demos scripts plugin benchmarks",
     "probes:isolation": "CHAMBER_SANDBOX_REQUIRED=1 node --experimental-strip-types probes/sandbox_confines.ts",
     "calibrate:paraphrase": "node --experimental-strip-types scripts/calibrate_paraphrase_threshold.ts",
     "eval:retrieval": "node --experimental-strip-types scripts/eval_retrieval.ts",
@@ -76,8 +84,8 @@
     "@slack/bolt": "^5.1.0",
     "@types/node": "^24.13.3",
     "discord.js": "^14.27.0",
-    "eslint": "^10.10.0",
+    "eslint": "^10.16.0",
     "typescript": "^5.9.3",
-    "typescript-eslint": "^8.70.0"
+    "typescript-eslint": "^8.74.0"
   }
 }

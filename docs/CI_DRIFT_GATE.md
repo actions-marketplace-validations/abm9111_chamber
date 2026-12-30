@@ -70,28 +70,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: abm9111/chamber@v0.1.5
+      - uses: abm9111/chamber@v0.2.2
         with:
           docs-path: docs
           code-path: src          # optional; omit to skip code indexing
           database: .chamber/chamber.sqlite   # must persist across runs
 ```
 
-The action pins the npm version it runs (`version` input) so your CI never
-floats on this project's latest release. Its `report` output carries the
-full `verify --json` object. This repo's own CI runs the action against its
-own docs (`.github/workflows/action-selftest.yml`).
+The action runs the repository code at the ref you pinned in `uses:` directly
+(no `npx`, no `npm install`, zero runtime dependencies), so your CI runs the
+exact release you pinned. Its `report` output carries the full `verify --json`
+object. This repo's own CI runs the action against its own docs
+(`.github/workflows/action-selftest.yml`).
 
 Without the action, the same gate by hand:
 
 ```yaml
       - uses: actions/setup-node@v4
-        with: { node-version: 26 }   # 26+, not 24: Node 24 refuses type
-                                     # stripping under node_modules, which is
-                                     # where npx puts the package (KL 18)
-      - run: npx -y @bu7umaid/chamber@0.1.5 ingest ./docs
-      - run: npx -y @bu7umaid/chamber@0.1.5 index-code ./src
-      - run: npx -y @bu7umaid/chamber@0.1.5 verify --json
+        with: { node-version: 24 }   # npx runs dist/, compiled JS since
+                                     # 0.1.3 (KL 18).
+      - run: npx -y @bu7umaid/chamber@0.2.2 ingest ./docs
+      - run: npx -y @bu7umaid/chamber@0.2.2 index-code ./src
+      - run: npx -y @bu7umaid/chamber@0.2.2 verify --json
 ```
 
 (Point `CHAMBER_DB`/config at the persisted database per the section above;

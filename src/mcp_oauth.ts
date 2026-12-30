@@ -10,12 +10,14 @@
  * Tokens stored in mcp_oauth_token. Never write secrets to audit detail.
  */
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { spawnSync } from "node:child_process";
 import type { DatabaseSync } from "node:sqlite";
 import { appendAudit } from "./audit.ts";
 import { canSealSecrets, sealSecret, openSecret } from "./secret_box.ts";
+import { isLoopbackBase } from "./config.ts";
+import { httpSync } from "./http_sync.ts";
 
 const META_TTL_MS = 60 * 60 * 1000;
 
@@ -68,16 +70,13 @@ export interface StoredToken {
 }
 
 function httpGet(url: string): { status: number; body: string } {
-  const r = spawnSync(
-    "curl",
-    ["-s", "-m", "15", "-w", "\n%{http_code}", "-L", url],
-    { encoding: "utf-8", maxBuffer: 2 * 1024 * 1024 },
-  );
-  const out = r.stdout || "";
-  const nl = out.lastIndexOf("\n");
-  const status = Number(out.slice(nl + 1)) || 0;
-  const body = nl >= 0 ? out.slice(0, nl) : out;
-  return { status, body };
+  const r = httpSync({
+    url,
+    timeoutSec: 15,
+    followRedirects: true,
+    maxBytes: 2 * 1024 * 1024,
+  });
+  return { status: r.status, body: r.body };
 }
 
 function httpPostForm(
@@ -89,29 +88,15 @@ function httpPostForm(
       ([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`,
     )
     .join("&");
-  const r = spawnSync(
-    "curl",
-    [
-      "-s",
-      "-m",
-      "20",
-      "-w",
-      "\n%{http_code}",
-      "-X",
-      "POST",
-      url,
-      "-H",
-      "Content-Type: application/x-www-form-urlencoded",
-      "-d",
-      data,
-    ],
-    { encoding: "utf-8", maxBuffer: 2 * 1024 * 1024 },
-  );
-  const out = r.stdout || "";
-  const nl = out.lastIndexOf("\n");
-  const status = Number(out.slice(nl + 1)) || 0;
-  const body = nl >= 0 ? out.slice(0, nl) : out;
-  return { status, body };
+  const r = httpSync({
+    url,
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: data,
+    timeoutSec: 20,
+    maxBytes: 2 * 1024 * 1024,
+  });
+  return { status: r.status, body: r.body };
 }
 
 /** Normalize resource URL for token key (strip trailing slash except root). */
@@ -121,9 +106,32 @@ export function normalizeResourceUrl(url: string): string {
   return `${u.origin}${path}`;
 }
 
-function requireHttps(url: string, label: string): void {
-  if (process.env.CHAMBER_OAUTH_ALLOW_HTTP === "1") return;
-  if (!url.startsWith("https://") && !url.startsWith("http://127.0.0.1") && !url.startsWith("http://localhost")) {
+/**
+ * Refuse to send OAuth traffic anywhere but TLS or this machine.
+ *
+ * This used to test the *string*: `startsWith("http://127.0.0.1")` accepts
+ * `http://127.0.0.1.attacker.invalid/x` and `http://127.0.0.1@attacker.invalid/x`,
+ * and a refresh token and client secret go to whatever host the URL really
+ * names. The decision is now made on the parsed URL. `https:` passes; `http:`
+ * passes only for the loopback hosts `isLoopbackBase` accepts; anything else,
+ * including a string that does not parse, is refused with the same message.
+ */
+export function requireHttps(url: string, label: string): void {
+  let protocol = "";
+  try {
+    protocol = new URL(url).protocol;
+  } catch {
+    // Not a URL: protocol stays "" and the refusal below applies.
+  }
+  if (process.env.CHAMBER_OAUTH_ALLOW_HTTP === "1") {
+    // The lab switch allows plain http to any host. It used to return before
+    // parsing, so it also allowed file:, smb: and any scheme an application
+    // registers, which `open` launches when handed an authorize URL.
+    if (protocol === "https:" || protocol === "http:") return;
+    throw new Error(`${label} must be an http or https URL`);
+  }
+  const ok = protocol === "https:" || (protocol === "http:" && isLoopbackBase(url));
+  if (!ok) {
     throw new Error(`${label} must be HTTPS (or set CHAMBER_OAUTH_ALLOW_HTTP=1 for lab)`);
   }
 }
@@ -192,8 +200,14 @@ export function fetchProtectedResourceMetadata(
   if (!servers.length) {
     throw new Error("PRM missing authorization_servers");
   }
+  const expectedResource = normalizeResourceUrl(resourceUrl);
+  if (raw.resource !== undefined && normalizeResourceUrl(String(raw.resource)) !== expectedResource) {
+    throw new Error(
+      `PRM resource mismatch: expected ${expectedResource}, got ${String(raw.resource)}`,
+    );
+  }
   return {
-    resource: String(raw.resource ?? normalizeResourceUrl(resourceUrl)),
+    resource: expectedResource,
     authorization_servers: servers,
     scopes_supported: raw.scopes_supported as string[] | undefined,
     bearer_methods_supported: raw.bearer_methods_supported as string[] | undefined,
@@ -206,10 +220,11 @@ export function fetchAuthorizationServerMetadata(
   issuer: string,
 ): AuthorizationServerMetadata {
   requireHttps(issuer, "authorization server");
-  const key = `as:${issuer.replace(/\/+$/, "")}`;
+  const normIssuer = issuer.replace(/\/+$/, "");
+  const key = `as:${normIssuer}`;
   const cached = cacheGet(db, key);
   const raw = cached ?? (() => {
-    const base = issuer.replace(/\/+$/, "");
+    const base = normIssuer;
     const urls = [
       `${base}/.well-known/oauth-authorization-server`,
       `${base}/.well-known/openid-configuration`,
@@ -227,6 +242,15 @@ export function fetchAuthorizationServerMetadata(
     throw new Error(lastErr);
   })();
 
+  if (raw.issuer !== undefined && String(raw.issuer).replace(/\/+$/, "") !== normIssuer) {
+    throw new Error(
+      `AS metadata issuer mismatch: expected ${normIssuer}, got ${String(raw.issuer)}`,
+    );
+  }
+  const methods = raw.code_challenge_methods_supported as string[] | undefined;
+  if (Array.isArray(methods) && !methods.includes("S256")) {
+    throw new Error("AS metadata does not advertise PKCE S256 support");
+  }
   const authorization_endpoint = String(raw.authorization_endpoint ?? "");
   const token_endpoint = String(raw.token_endpoint ?? "");
   if (!authorization_endpoint || !token_endpoint) {
@@ -239,8 +263,7 @@ export function fetchAuthorizationServerMetadata(
     registration_endpoint: raw.registration_endpoint
       ? String(raw.registration_endpoint)
       : undefined,
-    code_challenge_methods_supported:
-      raw.code_challenge_methods_supported as string[] | undefined,
+    code_challenge_methods_supported: methods,
     raw,
   };
 }
@@ -284,6 +307,10 @@ export function buildAuthorizeUrl(opts: {
   state: string;
   codeChallenge: string;
 }): string {
+  // The endpoint comes from the authorization server's metadata, which the MCP
+  // server being connected to chooses, and the result is printed and passed to
+  // `open` / `xdg-open`.
+  requireHttps(opts.authorizationEndpoint, "authorization_endpoint");
   const u = new URL(opts.authorizationEndpoint);
   u.searchParams.set("response_type", "code");
   u.searchParams.set("client_id", opts.clientId);
@@ -329,6 +356,7 @@ export function exchangeAuthorizationCode(
   };
   if (opts.clientSecret) fields.client_secret = opts.clientSecret;
 
+  requireHttps(opts.tokenEndpoint, "token_endpoint");
   const res = httpPostForm(opts.tokenEndpoint, fields);
   if (res.status < 200 || res.status >= 300) {
     appendAudit(db, {
@@ -449,7 +477,12 @@ function persistToken(
        issuer = excluded.issuer,
        client_id = excluded.client_id,
        access_token = excluded.access_token,
-       refresh_token = COALESCE(excluded.refresh_token, mcp_oauth_token.refresh_token),
+       refresh_token = CASE
+         WHEN mcp_oauth_token.issuer = excluded.issuer
+          AND mcp_oauth_token.client_id = excluded.client_id
+         THEN COALESCE(excluded.refresh_token, mcp_oauth_token.refresh_token)
+         ELSE excluded.refresh_token
+       END,
        scopes = excluded.scopes,
        token_type = excluded.token_type,
        expires_at = excluded.expires_at,
@@ -750,6 +783,7 @@ export function refreshAccessTokenDetailed(
 
   let res: { status: number; body: string };
   try {
+    requireHttps(tokenEndpoint, "token_endpoint");
     res = httpPostForm(tokenEndpoint, fields);
   } catch (e) {
     const err: RefreshResultErr = {
@@ -1163,6 +1197,17 @@ function waitForCallback(
           res.end("not found");
           return;
         }
+        const st = u.searchParams.get("state") ?? "";
+        const stBuf = Buffer.from(st, "utf8");
+        const expBuf = Buffer.from(expectedState, "utf8");
+        const stateMatch =
+          stBuf.length === expBuf.length && timingSafeEqual(stBuf, expBuf);
+        if (!stateMatch) {
+          // Reject stray/spoofed callback (even with ?error=) without aborting the legitimate login.
+          res.writeHead(400);
+          res.end("state mismatch");
+          return;
+        }
         const err = u.searchParams.get("error");
         if (err) {
           res.writeHead(400, { "Content-Type": "text/plain" });
@@ -1172,22 +1217,10 @@ function waitForCallback(
           reject(new Error(`OAuth error: ${err}`));
           return;
         }
-        const st = u.searchParams.get("state");
-        if (st !== expectedState) {
-          res.writeHead(400);
-          res.end("state mismatch");
-          clearTimeout(timer);
-          server.close();
-          reject(new Error("OAuth state mismatch"));
-          return;
-        }
         const code = u.searchParams.get("code");
         if (!code) {
           res.writeHead(400);
           res.end("missing code");
-          clearTimeout(timer);
-          server.close();
-          reject(new Error("OAuth missing code"));
           return;
         }
         const iss = u.searchParams.get("iss") ?? undefined;
@@ -1205,6 +1238,10 @@ function waitForCallback(
       }
     });
 
+    server.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
     server.listen(port, "127.0.0.1");
   });
 }

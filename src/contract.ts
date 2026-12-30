@@ -11,9 +11,11 @@
 
 import type { DatabaseSync } from "node:sqlite";
 import { commitBelief } from "./commit_belief.ts";
+import { citedPassage, joinPrepared, missingTermsIn, type PreparedText } from "./claim_support.ts";
+import { verifyPin } from "./pins.ts";
 import type { RejectedSource, SourceRef } from "./types.ts";
 
-export type ClaimKind = "observation" | "assertion" | "aporia" | "chatter";
+export type ClaimKind = "observation" | "assertion" | "aporia" | "chatter" | "heading";
 
 export interface ClassifiedClaim {
   kind: ClaimKind;
@@ -38,7 +40,7 @@ export interface ContractResult {
    * `action='absent'` that no surface reads. A status that reads as an
    * endorsement is worse than a refusal, because nobody goes looking.
    */
-  status: "ALLOWED" | "REFUSED" | "APORIA" | "DEBT" | "UNSUPPORTED";
+  status: "ALLOWED" | "REFUSED" | "APORIA" | "DEBT" | "UNSUPPORTED" | "HEADING";
   reason?: string;
   beliefId?: string;
   debtIds?: string[];
@@ -51,28 +53,67 @@ export interface ContractResult {
   rejectedSources?: RejectedSource[];
 }
 
+const ASSERTION_VERB = /\b(is|are|was|were|will|must|always|never|fact:)\b/i;
+/** The citation shape `citedIndices` reads (src/ask.ts). */
+const CITATION = /\[\d{1,2}\]/;
+
+/**
+ * A line that organises an answer rather than saying anything: a markdown
+ * heading, a line that is bold end to end, or a short label ending in a colon.
+ *
+ * Each was committed as an unsourced observation and printed `[UNSUPPORTED]`
+ * — one ledger row of noise per heading, on every answer a model formats.
+ *
+ * The exclusions are what keep this from being a way around the gate. A line
+ * with a citation is a claim about its source; a line with an assertion verb
+ * is a claim. What is left can still be a fact in label form ("Kingroon
+ * cheapest:"), so a heading is printed `[HEADING]` rather than dropped: it is
+ * not recorded and not endorsed, and the reader can see it was neither.
+ */
+function isHeading(text: string): boolean {
+  if (CITATION.test(text) || ASSERTION_VERB.test(text)) return false;
+  // A heading/label cannot end with sentence punctuation or assert currency/percentages.
+  if (/[.!?]$/.test(text.replace(/(\*\*|__)+$/, ""))) return false;
+  if (/[$€£¥₹]\s*\d|\d\s*%/.test(text)) return false;
+  if (/^#{1,6}\s+\S/.test(text)) return true;
+  if (/^(\*\*|__)(?:(?!\1).)+\1:?$/.test(text)) return true;
+  return text.length <= 80 && text.endsWith(":");
+}
+
 /** Heuristic claim classifier — conservative on assertions. */
 export function classifyClaims(reply: string): ClassifiedClaim[] {
+  // A bullet is a marker followed by whitespace. `^[-*•]\s*` also ate the
+  // first `*` of `**bold**`, so every bolded claim was stored as `*Name**…`.
   const lines = reply
     .split(/\n+/)
-    .map((l) => l.replace(/^[-*•]\s*/, "").trim())
+    .map((l) => l.trim().replace(/^[-*•]\s+/, "").trim())
     .filter(Boolean);
   const out: ClassifiedClaim[] = [];
   for (const text of lines) {
     if (
+      // A cited line or one carrying numeric facts is a claim, never an aporia:
+      // "It is unknown to most that X [1]" or "Revenue was $500M; CEO unknown."
+      // must not skip the support/strict gate.
+      !CITATION.test(text) &&
+      !/\d/.test(text) &&
       /\b(i don't know|unknown|uncertain|cannot verify|aporia|no evidence)\b/i.test(
         text,
       )
     ) {
       out.push({ kind: "aporia", text });
+    } else if (isHeading(text)) {
+      out.push({ kind: "heading", text });
     } else if (
+      // A line that cites a source, contains an assertion verb, or carries
+      // numeric figures is a claim, never chatter ("Noted: Q3 revenue is $9M"
+      // must not bypass strict mode).
+      !CITATION.test(text) &&
+      !ASSERTION_VERB.test(text) &&
+      !/\d/.test(text) &&
       /\b(you said|you asked|noted|acknowledged|queued|see spend)\b/i.test(text)
     ) {
       out.push({ kind: "chatter", text });
-    } else if (
-      /\b(is|are|was|were|will|must|always|never|fact:)\b/i.test(text) &&
-      text.length > 20
-    ) {
+    } else if (ASSERTION_VERB.test(text) && text.length > 20) {
       out.push({ kind: "assertion", text });
     } else {
       out.push({ kind: "observation", text });
@@ -86,6 +127,42 @@ function dropped(r: {
   rejectedSources?: RejectedSource[];
 }): RejectedSource[] | undefined {
   return r.rejectedSources?.length ? r.rejectedSources : undefined;
+}
+
+/**
+ * Split cited sources into those whose passages contain the claim's specifics
+ * and those withheld for lacking them. Only `vault_page` rows have a body to
+ * check; any other kind is passed through, and commitBelief drops it as
+ * kind_unregistered as before. The check is all-or-nothing over the union of
+ * cited passages: a claim whose numbers, names or domains are absent from
+ * every one of them keeps no citation at all.
+ */
+function withholdUnsupported(
+  db: DatabaseSync,
+  text: string,
+  cited: SourceRef[],
+): { kept: SourceRef[]; rejected: RejectedSource[] } {
+  const read = db.prepare(
+    `SELECT body, title, source_ref FROM vector_document WHERE id = ? AND source_kind = 'vault_page'`,
+  );
+  // Only pins that verify are judged here. A row that is missing, or whose
+  // content drifted from the pinned hash, is left for commitBelief to reject
+  // with its true reason (not_found, hash_mismatch); checking a drifted body
+  // would report terms_absent against text the claim never cited.
+  const bodyOf = new Map<SourceRef, PreparedText>();
+  for (const s of cited) {
+    if (s.kind !== "vault_page" || !verifyPin(db, s).ok) continue;
+    const row = read.get(s.refId) as { body: string; title: string | null; source_ref: string | null } | undefined;
+    if (row) bodyOf.set(s, citedPassage(row.body, row.title, row.source_ref));
+  }
+  if (bodyOf.size === 0) return { kept: cited, rejected: [] };
+  const missing = missingTermsIn(text, joinPrepared([...bodyOf.values()]));
+  if (missing.length === 0) return { kept: cited, rejected: [] };
+  const reason = `terms_absent: ${missing.join(", ")}`;
+  return {
+    kept: cited.filter((s) => !bodyOf.has(s)),
+    rejected: [...bodyOf.keys()].map((s) => ({ refId: s.refId, reason })),
+  };
 }
 
 /**
@@ -110,7 +187,7 @@ export function enforceClaimContract(
     strict?: boolean;
   } = {},
 ): ContractResult {
-  const sources: SourceRef[] = (opts.sources ?? []).map((s) => ({
+  const cited: SourceRef[] = (opts.sources ?? []).map((s) => ({
     kind: s.kind,
     refId: s.refId,
     snapshotHash: s.snapshotHash,
@@ -120,6 +197,12 @@ export function enforceClaimContract(
 
   if (claim.kind === "chatter") {
     return { ok: true, status: "ALLOWED", reason: "non-load-bearing chatter" };
+  }
+
+  // No commitBelief: nothing is written, so nothing needs a source. Its own
+  // status rather than chatter's ALLOWED, which would read as an endorsement.
+  if (claim.kind === "heading") {
+    return { ok: true, status: "HEADING", reason: "structural line — not recorded" };
   }
 
   if (claim.kind === "aporia") {
@@ -154,6 +237,17 @@ export function enforceClaimContract(
         };
   }
 
+  // A verified pin proves a passage is real, not that it says this claim.
+  // Checked here, at the commit, so every caller gets it: runAsk, and the
+  // turn / server / Discord / Slack / gateway paths through
+  // enforceReplyContract, which accepted `sources` and never checked them.
+  const support = withholdUnsupported(db, claim.text, cited);
+  const sources = support.kept;
+  const rejectedWith = (r: { rejectedSources?: RejectedSource[] }): RejectedSource[] | undefined => {
+    const all = [...support.rejected, ...(r.rejectedSources ?? [])];
+    return all.length ? all : undefined;
+  };
+
   if (claim.kind === "assertion") {
     // Cited nothing: refusable without opening a transaction, because no
     // verification can change a count of zero.
@@ -163,6 +257,7 @@ export function enforceClaimContract(
         status: "REFUSED",
         reason:
           "completion contract: load-bearing assertion lacks source pins (strict)",
+        rejectedSources: rejectedWith({}),
       };
     }
     // Cited something: whether any of it *survives* is not knowable out here.
@@ -188,7 +283,7 @@ export function enforceClaimContract(
         status: "REFUSED",
         reason: r.reason,
         debtIds: r.debtIds,
-        rejectedSources: dropped(r),
+        rejectedSources: rejectedWith(r),
       };
     }
     // Unsourced belief path mints debt inside commitBelief
@@ -204,14 +299,14 @@ export function enforceClaimContract(
         reason: "committed with open citation debt — not load-bearing until paid",
         beliefId: r.beliefId,
         debtIds: debts.map((d) => d.id),
-        rejectedSources: dropped(r),
+        rejectedSources: rejectedWith(r),
       };
     }
     return {
       ok: true,
       status: "ALLOWED",
       beliefId: r.beliefId,
-      rejectedSources: dropped(r),
+      rejectedSources: rejectedWith(r),
     };
   }
 
@@ -237,7 +332,7 @@ export function enforceClaimContract(
       ok: false,
       status: "REFUSED",
       reason: r.reason,
-      rejectedSources: dropped(r),
+      rejectedSources: rejectedWith(r),
     };
   }
   // An observation is not an assertion, so commitBelief mints no debt for it
@@ -250,7 +345,7 @@ export function enforceClaimContract(
       ok: true,
       status: "ALLOWED",
       beliefId: r.beliefId,
-      rejectedSources: dropped(r),
+      rejectedSources: rejectedWith(r),
     };
   }
   return {
@@ -258,7 +353,7 @@ export function enforceClaimContract(
     status: "UNSUPPORTED",
     reason: "recorded with no verified source — not evidence for anything",
     beliefId: r.beliefId,
-    rejectedSources: dropped(r),
+    rejectedSources: rejectedWith(r),
   };
 }
 

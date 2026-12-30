@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.abm9111/chamber",
-  "description": "Cited Q&A over your own notes, plus drift detection when a cited source changes. Local-first CLI.",
+  "description": "Checks a claim's numbers, names and file names against your indexed notes. Local; no model.",
   "repository": {
     "url": "https://github.com/abm9111/chamber",
     "source": "github"
   },
-  "version": "0.1.5",
+  "version": "0.2.2",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@bu7umaid/chamber",
-      "version": "0.1.5",
+      "version": "0.2.2",
       "transport": {
         "type": "stdio"
       },

@@ -5,7 +5,12 @@
  *   npm test
  */
 
-import { openChamberDb } from "../src/db.ts";
+import { openChamberDb, secureDatabaseFile, tmpFallbackDbPath } from "../src/db.ts";
+import { CURL_FIXED_ARGV, buildCurlInvocation, httpSync } from "../src/http_sync.ts";
+import { TurnPool, TurnWorkerError } from "../src/turn_pool.ts";
+import { isSqliteBusy } from "../src/turn.ts";
+import { mcpDiscover } from "../src/mcp_client.ts";
+import { TelegramGateway, canTelegramTalk, TELEGRAM_TALK_REFUSAL, withoutTelegramToken, telegramApiText } from "../src/gateway.ts";
 import { claimHash, newId, sha256 } from "../src/hash.ts";
 import { commitBelief } from "../src/commit_belief.ts";
 import {
@@ -36,6 +41,7 @@ import {
   buildMerkleLayers,
 } from "../src/merkle.ts";
 import { embedMinilmBatch } from "../src/embedder.ts";
+import { createMinilmSession } from "../src/minilm_session.ts";
 import {
   localHashEmbed,
   cosineSimilarity,
@@ -58,10 +64,46 @@ import {
   findGonePinnedFiles,
   findGoneDocuments,
   pruneGoneDocuments,
+  pruneDocuments,
+  forgetExcludedPinPaths,
+  documentIdsOfFiles,
+  findExcludedDocuments,
   buildVerifyReport,
   CITABLE_SOURCE_KINDS,
+  vaultPageHash,
 } from "../src/pins.ts";
 import { runAsk, citedIndices, stubDisclosure } from "../src/ask.ts";
+import { checkClaims, formatCheck } from "../src/check.ts";
+import { citedPassage, missingTerms, missingTermsIn, specificTerms } from "../src/claim_support.ts";
+import { withSiblings } from "../src/siblings.ts";
+import {
+  BARE_SCRIPT,
+  JOB_LABEL,
+  PINNED_SCRIPT,
+  RELEASE_COMMAND,
+  originCredentialRefusal,
+  pinCheckout,
+  pinJobPlist,
+  noPlistParser,
+  pinRelease,
+  plutilParser,
+  readJobPlist,
+  readJobPlistText,
+  redactUserinfo,
+  setGitTimeouts,
+  writeFileAtomic,
+  type Launchctl,
+  type LaunchctlResult,
+  type PinOptions,
+  type PinOutcome,
+  type PlistParse,
+  type PlistParser,
+} from "../src/release_pin.ts";
+// What fix wave 5 adds is reached through a namespace, so that an export that is
+// missing fails the one test that needs it instead of stopping the whole run.
+import * as pinApi from "../src/release_pin.ts";
+import * as launcher from "../plugin/launcher.mjs";
+import * as commitApi from "../src/commit_belief.ts";
 import {
   minilmAvailable,
   minilmInstalled,
@@ -71,7 +113,14 @@ import {
   embedLocalBatch,
   HASH_MODEL,
   MINILM_MODEL,
+  STDIN_CAP_BYTES,
+  chunkJsonStdin,
+  embedMinilm,
+  noteMinilmStderr,
+  MinilmIntegrityError,
 } from "../src/embedder.ts";
+// Reached through a namespace so that an export that is missing fails the one test that needs it.
+import * as embedderApi from "../src/embedder.ts";
 import { CALIBRATED_THRESHOLDS } from "../src/commit_belief.ts";
 import {
   claimsDifferMaterially,
@@ -84,7 +133,7 @@ import {
   verifyMmrInclusion,
   syncMerkleIncremental,
 } from "../src/merkle_inc.ts";
-import { completeSync } from "../src/model.ts";
+import { complete, completeSync, modelTimeoutMs } from "../src/model.ts";
 import {
   classifyClaims,
   enforceClaimContract,
@@ -153,6 +202,9 @@ import {
   refreshAccessTokenWithRetry,
   resetRefreshMockSequence,
   formatRefreshError,
+  requireHttps,
+  exchangeAuthorizationCode,
+  fetchProtectedResourceMetadata,
 } from "../src/mcp_oauth.ts";
 import { sealSecret, openSecret } from "../src/secret_box.ts";
 // Aliased because the v1-compatibility test has to rebuild the *old* sealed
@@ -178,6 +230,9 @@ import {
   slackApprove,
   slackScopeId,
   openSlackDb,
+  postPendingWriteToOps,
+  canSlackTalk,
+  SLACK_TALK_REFUSAL,
 } from "../src/slack_ops.ts";
 import {
   canDiscordApprove,
@@ -188,9 +243,10 @@ import {
   formatAttachmentMeta,
   chunkDiscordMessage,
   openDiscordDb,
+  postPendingWriteToDiscordOps,
 } from "../src/discord_ops.ts";
 // Importing this module must not start a gateway; see `invokedDirectly` there.
-import { openGatewayDb } from "../src/gateway_runner.ts";
+import { openGatewayDb, DiscordGateway, SlackGateway } from "../src/gateway_runner.ts";
 import {
   checkRateLimit,
   resetRateLimits,
@@ -202,11 +258,16 @@ import { scanForSecrets, skillSecretScanRefuse } from "../src/secret_scan.ts";
 import { formatErrorChain } from "../src/error_chain.ts";
 import { assertSpendBudget } from "../src/spend.ts";
 import {
+  classifyEntry,
+  countExcludeMatches,
   ingestDirectory,
   parseIngestArgs,
+  formatIngestLine,
+  pathRefusal,
   splitFrontmatter,
   type IngestReport,
 } from "../src/ingest.ts";
+import { mergeDeclaredFolders, parseNotesArgs } from "../src/declared_folders.ts";
 import {
   PASSAGE_MAX_TOKENS,
   estimateTokens,
@@ -220,20 +281,26 @@ import {
   loadConfig,
   explainConfig,
 } from "../src/config.ts";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync, spawn, execFileSync } from "node:child_process";
 import { isAsyncFunction } from "node:util/types";
+import type { AddressInfo } from "node:net";
 import {
   appendFileSync,
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
+  truncateSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -257,9 +324,19 @@ type Suite =
   | "qm"
   | "slack"
   | "discord"
+  | "telegram"
   | "pins"
   | "cli"
   | "config"
+  | "daemon"
+  | "embedder"
+  | "release"
+  | "secret_box"
+  | "model"
+  | "db"
+  | "server"
+  | "http_sync"
+  | "turn_pool"
   | "all";
 
 interface TestResult {
@@ -366,10 +443,19 @@ function suiteFromArg(): Suite {
     "qm",
     "slack",
     "discord",
+    "telegram",
     "pins",
     "cli",
     "config",
     "daemon",
+    "embedder",
+    "release",
+    "secret_box",
+    "model",
+    "db",
+    "server",
+    "http_sync",
+    "turn_pool",
     "all",
   ].includes(v)
     ? v
@@ -663,6 +749,37 @@ test("pins", "the same passage keeps its id across a rebuilt index", () => {
     model: LOCAL_HASH_MODEL,
   });
   assert(other.id !== a.id, "different passages must not collide");
+});
+
+test("pins", "upsertDocument stores the hash vaultPageHash returns", () => {
+  const db = freshDb();
+  const body = "the body";
+  const nullHash = vaultPageHash({ title: null, body, source_ref: "n.md#p0" });
+  const emptyHash = vaultPageHash({ title: "", body, source_ref: "n.md#p1" });
+  assert(nullHash !== emptyHash, "a null title and an empty title must hash differently");
+
+  const injected = {
+    embedding: new Float32Array(8),
+    model: "test-hash",
+  };
+  const missing = upsertDocument(db, {
+    sourceKind: "vault_page",
+    sourceRef: "n.md#p0",
+    body,
+    ...injected,
+  });
+  const empty = upsertDocument(db, {
+    sourceKind: "vault_page",
+    sourceRef: "n.md#p1",
+    title: "",
+    body,
+    ...injected,
+  });
+  const stored = (id: string): string =>
+    (db.prepare(`SELECT snapshot_hash FROM vector_document WHERE id = ?`).get(id) as { snapshot_hash: string })
+      .snapshot_hash;
+  assert(stored(missing.id) === nullHash, "omitted title must store the null-title hash");
+  assert(stored(empty.id) === emptyHash, "empty title must store the empty-title hash");
 });
 
 /**
@@ -973,6 +1090,32 @@ test("pins", "a moved pin is never rescued by another file's identical text", ()
  * Uses the real ingest path rather than hand-written rows, because the orphan
  * sweep that deletes the tail is part of what is being tested.
  */
+test("pins", "ingest applies the dotted and extension rules to where a symlink lands", () => {
+  // Review E, 2026-09-27: links into .obsidian were indexed without
+  // --include-dotted, and a .md link to a .json file took the link's extension.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "chamber-ingest-links-")));
+  try {
+    mkdirSync(join(dir, ".obsidian"));
+    writeFileSync(join(dir, ".obsidian", "x.md"), "# Hidden\n\nPlugin settings.\n");
+    writeFileSync(join(dir, "data.json"), "{\"a\": 1}\n");
+    writeFileSync(join(dir, "real.md"), "# Real\n\nA note.\n");
+    symlinkSync(join(dir, ".obsidian"), join(dir, "notes"));
+    symlinkSync(join(dir, ".obsidian", "x.md"), join(dir, "y.md"));
+    symlinkSync(join(dir, "data.json"), join(dir, "z.md"));
+    symlinkSync(join(dir, "real.md"), join(dir, "c.txt"));
+    const db = freshDb();
+    ingestDirectory(db, dir);
+    const refs = (db.prepare("SELECT source_ref FROM vector_document").all() as { source_ref: string }[]).map((r) => r.source_ref).sort();
+    assert(JSON.stringify(refs) === JSON.stringify(["real.md#p0"]), `only the plain note: ${JSON.stringify(refs)}`);
+    const opted = freshDb();
+    ingestDirectory(opted, dir, { includeDotted: true });
+    const withDots = (opted.prepare("SELECT source_ref FROM vector_document").all() as { source_ref: string }[]).map((r) => r.source_ref);
+    assert(withDots.includes("y.md#p0") && !withDots.some((r) => r.startsWith("z.md")), `opted in: ${JSON.stringify(withDots)}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("pins", "a pin whose row was swept by a shrinking note is found where the text moved", () => {
   const db = freshDb();
   const dir = mkdtempSync(join(tmpdir(), "chamber-shrink-"));
@@ -4133,6 +4276,71 @@ test("pins", "ingestDirectory honours exclude patterns", () => {
   assert(r.ingested === 1, `expected 1 ingested, got ${r.ingested}`);
 });
 
+test("pins", "check: the path walk and the ingest walk classify the same entries", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "chamber-classify-")));
+  try {
+    mkdirSync(join(root, "notes"));
+    mkdirSync(join(root, ".hidden"));
+    writeFileSync(join(root, "notes", "ok.md"), "The audit store is SQLite.\n");
+    writeFileSync(join(root, ".hidden", "s.md"), "The audit store is SQLite.\n");
+    writeFileSync(join(root, "data.json"), "{}\n");
+    symlinkSync(join(root, ".hidden", "s.md"), join(root, "notes", "dotted.md"));
+    symlinkSync(join(root, "data.json"), join(root, "notes", "via.md"));
+    const outside = join(root, "..", `${basename(root)}-out.md`);
+    writeFileSync(outside, "The audit store is SQLite.\n");
+    symlinkSync(outside, join(root, "notes", "leave.md"));
+    const fifo = spawnSync("mkfifo", [join(root, "notes", "pipe.md")]);
+    assert(fifo.status === 0, `mkfifo failed: ${fifo.stderr}`);
+    mkdirSync(join(root, "Private"));
+    writeFileSync(join(root, "Private", "secret.md"), "The audit store is SQLite.\n");
+    // A link whose *target* is excluded: ingest skips `link` and never descends.
+    symlinkSync(join(root, "Private"), join(root, "link"));
+
+    const planted = [
+      join(root, "notes", "ok.md"),
+      join(root, "notes", "dotted.md"),
+      join(root, "notes", "via.md"),
+      join(root, "notes", "leave.md"),
+      join(root, "notes", "pipe.md"),
+      join(root, "Private", "secret.md"),
+      join(root, "link"),
+      join(root, "link", "secret.md"),
+    ];
+    for (const abs of planted) {
+      const refused = pathRefusal(root, ["Private"], abs);
+      const ingested = ingestDirectory(freshDb(), root, { exclude: ["Private"] });
+      const rel = relative(root, abs).split(sep).join("/");
+      const skipped =
+        ingested.skipped.find((s) => s.path === rel) ??
+        (refused !== null
+          ? ingested.skipped.find(
+              (s) => s.kind === refused.kind && s.reason === refused.reason,
+            )
+          : undefined);
+      if (abs.endsWith("ok.md")) {
+        assert(refused === null, `ok.md must be readable: ${JSON.stringify(refused)}`);
+        assert(skipped === undefined, `ok.md must be ingested: ${JSON.stringify(ingested.skipped)}`);
+      } else {
+        assert(refused !== null && skipped !== undefined, `${rel} must be refused by both`);
+        assert(refused!.kind === skipped!.kind && refused!.reason === skipped!.reason, `${rel}: walk ${JSON.stringify(skipped)} path ${JSON.stringify(refused)}`);
+      }
+    }
+    const counts = countExcludeMatches(root, ["Private", "no-such"]);
+    assert(counts.find((c) => c.raw === "Private")!.matched > 0, JSON.stringify(counts));
+    assert(counts.find((c) => c.raw === "no-such")!.matched === 0, JSON.stringify(counts));
+    const rows = countExcludeMatches(root, ["Private", "private/", "../bad", "Private"]);
+    assert(
+      rows.length === 4 && rows.map((r) => r.raw).join("|") === "Private|private/|../bad|Private",
+      `one row per input pattern: ${JSON.stringify(rows)}`,
+    );
+    assert(rows[0]!.matched > 0 && rows[2]!.matched === 0 && rows[3]!.matched === 0, JSON.stringify(rows));
+    assert(typeof classifyEntry === "function", "classifyEntry is exported");
+    rmSync(outside);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test(
   "pins",
   "ingestDirectory re-ingest updates the same document id rather than minting a new one",
@@ -4548,6 +4756,192 @@ test("pins", "prune deletes nothing when the ingest root itself is unreachable",
   assert(after.c === before.c, "the corpus must be untouched");
 });
 
+/**
+ * An exclude added after a root was ingested used to steer only the next
+ * walk: the passages already written stayed and kept answering retrieval, and
+ * `prune` could not see them because their files were still on disk.
+ */
+test("pins", "prune finds and removes files a root's exclude list now covers", () => {
+  const base = mkdtempSync(join(tmpdir(), "chamber-prune-excl-"));
+  // The root sits under a directory named `private` on purpose: the pattern
+  // must match below the root only, never the root's own ancestry.
+  const dir = join(base, "private", "vault");
+  mkdirSync(join(dir, "private"), { recursive: true });
+  mkdirSync(join(dir, "notes", "private"), { recursive: true });
+  writeFileSync(join(dir, "keep.md"), "# Keep\n\n## S\n\nA note that stays.\n");
+  writeFileSync(join(dir, "private", "a.md"), "# A\n\n## S\n\nSecret one.\n");
+  writeFileSync(join(dir, "notes", "private", "b.md"), "# B\n\n## S\n\nSecret two.\n");
+  // Configured through a symlink, as ~/Vault is: the stored ingestRoot is the
+  // realpath, and the config names the link.
+  const link = join(base, "link");
+  symlinkSync(dir, link);
+  const db = freshDb();
+  ingestDirectory(db, dir, { embedBatch: (texts) => embedLocalBatch(texts, "hash") });
+
+  const found = findExcludedDocuments(db, [{ root: link, exclude: ["private"] }]);
+  const names = found.map((g) => g.file.split("/").slice(-2).join("/")).sort();
+  assert(
+    JSON.stringify(names) === '["private/a.md","private/b.md"]',
+    `expected the two private files at any depth, got ${JSON.stringify(names)}`,
+  );
+  assert(
+    findExcludedDocuments(db, [{ root: link, exclude: [] }]).length === 0,
+    "no exclude list, nothing excluded",
+  );
+  assert(
+    findExcludedDocuments(db, [{ root: join(base, "elsewhere"), exclude: ["private"] }])
+      .length === 0,
+    "a pattern on another root must not touch this one",
+  );
+
+  const out = pruneDocuments(db, new Set(found.flatMap((g) => g.ids)));
+  assert(out.files === 2 && out.passages >= 2, JSON.stringify(out));
+  const left = db
+    .prepare(`SELECT source_ref AS r FROM vector_document`)
+    .all() as { r: string }[];
+  assert(
+    left.length > 0 && left.every((x) => x.r.startsWith("keep.md")),
+    `only keep.md may remain, got ${JSON.stringify(left)}`,
+  );
+  rmSync(base, { recursive: true, force: true });
+});
+
+test("pins", "prune: a symlinked file whose target is excluded, and rows from another root", () => {
+  // Review repros, 2026-09-26. (1) ingest skips link/a.md when `real` is
+  // excluded, but the matcher read only the stored `link/a.md`. (2) Deleting
+  // by file path also took rows a bare `ingest <subdir>` wrote under another
+  // root: the dry run listed 1 passage and --confirm deleted 2.
+  const base = mkdtempSync(join(tmpdir(), "chamber-prune-link-"));
+  const root = join(base, "root");
+  mkdirSync(join(root, "real"), { recursive: true });
+  writeFileSync(join(root, "real", "a.md"), "# A\n\n## S\n\nGamma through the link.\n");
+  symlinkSync(join(root, "real"), join(root, "link"));
+  mkdirSync(join(root, "private"));
+  writeFileSync(join(root, "private", "s.md"), "# S\n\n## S\n\nZebra private note.\n");
+  const db = freshDb();
+  const embed = { embedBatch: (texts: string[]) => embedLocalBatch(texts, "hash") };
+  ingestDirectory(db, root, embed);
+  ingestDirectory(db, join(root, "private"), embed); // a second root over one file
+
+  const viaLink = findExcludedDocuments(db, [{ root, exclude: ["real"] }]);
+  assert(
+    viaLink.some((g) => g.file.endsWith(join("link", "a.md")) || g.file.endsWith(join("real", "a.md"))),
+    `the file reached through the link must be found: ${JSON.stringify(viaLink.map((g) => g.file))}`,
+  );
+
+  const found = findExcludedDocuments(db, [{ root, exclude: ["private"] }]);
+  const listed = found.reduce((n, g) => n + g.passages, 0);
+  // Precondition, so this cannot pass vacuously: the same file path names
+  // more rows than were listed — the other root's copy that deleting by path
+  // used to take as well.
+  const byPath = documentIdsOfFiles(db, new Set(found.map((g) => g.file))).size;
+  assert(byPath > listed, `setup: expected the path to name extra rows, ${byPath} vs ${listed}`);
+  const before = (db.prepare(`SELECT count(*) n FROM vector_document`).get() as { n: number }).n;
+  const out = pruneDocuments(db, new Set(found.flatMap((g) => g.ids)));
+  const after = (db.prepare(`SELECT count(*) n FROM vector_document`).get() as { n: number }).n;
+  assert(out.passages === listed, `listed ${listed}, deleted ${out.passages}`);
+  assert(before - after === listed, `rows gone ${before - after}, listed ${listed}`);
+  rmSync(base, { recursive: true, force: true });
+});
+
+test("pins", "an excluded passage is removed even when cited, and the loss is recorded", () => {
+  // Owner decision, 2026-09-26: an exclude is usually a privacy act, and a
+  // cited passage kept by prune went on answering retrieval. It is deleted;
+  // each belief that cited it is named in the hash-chained audit log, and
+  // verify then reports those pins not_found — visible, not silent. A *gone*
+  // file's cited passage is still kept: there the stored body is the last
+  // copy of the evidence, and nothing asked for it to go.
+  const dir = mkdtempSync(join(tmpdir(), "chamber-prune-excl-cited-"));
+  mkdirSync(join(dir, "private"));
+  writeFileSync(join(dir, "private", "p.md"), "# P\n\n## S\n\nZebra private fact.\n");
+  const db = freshDb();
+  ingestDirectory(db, dir, { embedBatch: (texts) => embedLocalBatch(texts, "hash") });
+  const id = (db.prepare(`SELECT id FROM vector_document WHERE source_ref LIKE 'private/p.md#%'`).get() as { id: string }).id;
+  const snapshotHash = verifyPin(db, { kind: "vault_page", refId: id, snapshotHash: "" }).actualHash!;
+  const bel = commitBelief(db, {
+    type: "inference",
+    text: "the zebra fact is private",
+    sources: [{ kind: "vault_page", refId: id, snapshotHash }],
+    authorFamily: "test",
+    path: "fast",
+    requireVerifiedSupport: true,
+  });
+  assert(bel.ok, JSON.stringify(bel));
+
+  const excluded = new Set(findExcludedDocuments(db, [{ root: dir, exclude: ["private"] }]).flatMap((g) => g.ids));
+  const out = pruneDocuments(db, excluded, { deletePinned: excluded });
+  const left = (db.prepare(`SELECT count(*) n FROM vector_document WHERE id = ?`).get(id) as { n: number }).n;
+  assert(left === 0 && out.pinnedDeleted === 1, `the cited excluded row must go: ${JSON.stringify(out)}`);
+  const audit = db
+    .prepare(`SELECT detail_json AS d FROM audit_event WHERE action = 'evidence_pruned'`)
+    .all() as { d: string }[];
+  assert(
+    audit.length === 1 && audit[0]!.d.includes(bel.beliefId!) && audit[0]!.d.includes(id),
+    `the loss must be in the audit log with the belief and the row: ${JSON.stringify(audit)}`,
+  );
+  const vr = buildVerifyReport(db);
+  assert(vr.broken + vr.degraded > 0, "verify must now report the belief's evidence as missing");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pins", "no pin keeps an excluded file's name, even when its row was swept earlier", () => {
+  // VIGIL EGRESS-002 on 9207e6d: prune cleared pinned_ref only for rows it
+  // deleted. A pin whose row an earlier re-ingest had already swept (the note
+  // shrank) kept "private/passport.md#p1" forever.
+  const db = freshDb();
+  const root = mkdtempSync(join(tmpdir(), "chamber-forget-"));
+  mkdirSync(join(root, "private"));
+  writeFileSync(join(root, "private", "passport.md"), "# P\n");
+  const realRoot = realpathSync(root);
+  const bel = commitBelief(db, { type: "belief", text: "an unsourced claim to hang a pin on", sources: [], authorFamily: "test", path: "deep" });
+  assert(bel.ok, JSON.stringify(bel));
+  db.prepare(
+    `INSERT INTO belief_source (id, belief_id, kind, ref_id, snapshot_hash, provenance, pinned_ref, pinned_root)
+     VALUES ('src_x', ?, 'vault_page', 'vdoc_gone', 'h', 'vector', 'private/passport.md#p1', ?)`,
+  ).run(bel.beliefId!, realRoot);
+  db.prepare(
+    `INSERT INTO belief_source (id, belief_id, kind, ref_id, snapshot_hash, provenance, pinned_ref, pinned_root)
+     VALUES ('src_y', ?, 'vault_page', 'vdoc_keep', 'h', 'vector', 'notes/public.md#p0', ?)`,
+  ).run(bel.beliefId!, realRoot);
+  const n = forgetExcludedPinPaths(db, [{ root, exclude: ["private"] }]);
+  const rows = db.prepare(`SELECT id, pinned_ref AS r FROM belief_source ORDER BY id`).all() as { id: string; r: string | null }[];
+  assert(n === 1, `one pin forgotten, got ${n}`);
+  assert(rows.find((x) => x.id === "src_x")!.r === null, "the excluded path must be cleared");
+  assert(rows.find((x) => x.id === "src_y")!.r === "notes/public.md#p0", "other pins keep their position");
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("pins", "pruneDocuments keeps a cited row unless told to delete it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-prune-excl-pin-"));
+  mkdirSync(join(dir, "drafts"));
+  writeFileSync(join(dir, "drafts", "c.md"), "# C\n\n## S\n\nRefunds close after thirty days.\n");
+  const db = freshDb();
+  ingestDirectory(db, dir, { embedBatch: (texts) => embedLocalBatch(texts, "hash") });
+  const doc = db
+    .prepare(`SELECT id FROM vector_document WHERE source_ref LIKE ?`)
+    .get("drafts/c.md#%") as { id: string };
+  const snapshotHash = verifyPin(db, { kind: "vault_page", refId: doc.id, snapshotHash: "" })
+    .actualHash!;
+  const r = commitBelief(db, {
+    type: "inference",
+    text: "refunds close after thirty days",
+    sources: [{ kind: "vault_page", refId: doc.id, snapshotHash }],
+    authorFamily: "test",
+    path: "fast",
+    requireVerifiedSupport: true,
+  });
+  assert(r.ok, `setup: ${JSON.stringify(r)}`);
+
+  const found = findExcludedDocuments(db, [{ root: dir, exclude: ["drafts"] }]);
+  const out = pruneDocuments(db, new Set(found.flatMap((g) => g.ids)));
+  assert(out.pinnedSkipped >= 1, `the cited passage must be kept, got ${JSON.stringify(out)}`);
+  const still = db
+    .prepare(`SELECT COUNT(*) AS c FROM vector_document WHERE id = ?`)
+    .get(doc.id) as { c: number };
+  assert(still.c === 1, "the pinned row must survive");
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("pins", "an opaque run is charged far more than prose of the same length", () => {
   const blob = "v3k4pkWfZLXQXuqJHWdnHsVcsjy7Ihz9taiAHDT5io6ADA1RsVyDtXroGgKhGb40";
   const prose = "warehouse reconciliation throughput manifests couriers nightly batch";
@@ -4783,12 +5177,250 @@ test(
 
     assert(before === after, `re-ingest changed rows:\n${before}\n${after}`);
     assert(
-      JSON.stringify(first.documentIds) === JSON.stringify(second.documentIds),
-      "re-ingest rotated document ids",
+      second.unchanged + second.passages === first.passages,
+      `re-ingest lost passages: wrote ${second.passages}, kept ${second.unchanged}, had ${first.passages}`,
     );
     assert(second.removed === 0, `an unchanged file removed ${second.removed} row(s)`);
   },
 );
+
+const THREE_PASSAGES =
+  "# Note\n\nalpha body one\n\n## Two\n\nbeta body two\n\n## Three\n\ngamma body three\n";
+
+function minilmVectors(texts: readonly string[]) {
+  return texts.map(() => ({
+    vector: new Float32Array(384).fill(0.25),
+    model: MINILM_MODEL,
+    dims: 8,
+    kind: "hash" as const,
+  }));
+}
+
+function plantUpdatedAt(db: ReturnType<typeof freshDb>): void {
+  db.prepare(
+    `UPDATE vector_document SET updated_at = '2000-01-01T00:00:00.000Z'`,
+  ).run();
+}
+
+test("pins", "a second ingest of an unchanged MiniLM file calls no embedder", () => {
+  const db = freshDb();
+  const dir = mkdtempSync(join(tmpdir(), "chamber-skip-same-"));
+  writeFileSync(join(dir, "note.md"), THREE_PASSAGES);
+  const calls: string[][] = [];
+  const first = ingestDirectory(db, dir, {
+    embedBatch: (texts) => {
+      calls.push(texts);
+      return minilmVectors(texts);
+    },
+  });
+  assert(first.passages === 3, `setup: expected 3 passages, got ${first.passages}`);
+  assert(first.unchanged === 0, `first ingest kept ${first.unchanged}`);
+  const ids = first.documentIds.slice();
+  plantUpdatedAt(db);
+  calls.length = 0;
+  const second = ingestDirectory(db, dir, {
+    embedBatch: (texts) => {
+      calls.push(texts);
+      return minilmVectors(texts);
+    },
+  });
+  assert(calls.length === 0, `unchanged file called the embedder: ${JSON.stringify(calls)}`);
+  assert(second.unchanged === 3 && second.passages === 0, JSON.stringify(second));
+  assert(second.documentIds.length === 0, "a kept passage is not a row written this call");
+  assert(second.ingested === 1, "a fully kept file was still read");
+  const rows = db
+    .prepare(`SELECT id, updated_at FROM vector_document ORDER BY source_ref`)
+    .all() as { id: string; updated_at: string }[];
+  assert(rows.map((r) => r.id).join() === ids.join(), `ids rotated: ${JSON.stringify(rows)}`);
+  assert(
+    rows.every((r) => r.updated_at === "2000-01-01T00:00:00.000Z"),
+    `a rewrite hid inside the same clock instant: ${JSON.stringify(rows)}`,
+  );
+});
+
+test("pins", "editing the middle passage embeds that body and leaves the other two", () => {
+  const db = freshDb();
+  const dir = mkdtempSync(join(tmpdir(), "chamber-skip-mid-"));
+  const file = join(dir, "note.md");
+  writeFileSync(file, THREE_PASSAGES);
+  const first = ingestDirectory(db, dir, { embedBatch: minilmVectors });
+  const before = db
+    .prepare(`SELECT id, source_ref, snapshot_hash FROM vector_document ORDER BY source_ref`)
+    .all() as { id: string; source_ref: string; snapshot_hash: string }[];
+  plantUpdatedAt(db);
+  writeFileSync(file, THREE_PASSAGES.replace("beta body two", "beta body changed"));
+  const calls: string[][] = [];
+  const second = ingestDirectory(db, dir, {
+    embedBatch: (texts) => {
+      calls.push(texts);
+      return minilmVectors(texts);
+    },
+  });
+  assert(first.passages === 3, `setup: expected 3 passages, got ${first.passages}`);
+  assert(calls.length === 1 && calls[0]!.length === 1, JSON.stringify(calls));
+  assert(calls[0]![0]!.includes("beta body changed"), calls[0]![0]);
+  assert(second.unchanged === 2 && second.passages === 1, JSON.stringify(second));
+  const after = db
+    .prepare(`SELECT id, source_ref, snapshot_hash, updated_at FROM vector_document ORDER BY source_ref`)
+    .all() as { id: string; source_ref: string; snapshot_hash: string; updated_at: string }[];
+  assert(after.map((r) => r.id).join() === before.map((r) => r.id).join(), "ids rotated");
+  const mid = after[1]!;
+  assert(mid.snapshot_hash !== before[1]!.snapshot_hash, "the edited passage kept its old hash");
+  assert(after[0]!.updated_at === "2000-01-01T00:00:00.000Z", "passage 0 was rewritten");
+  assert(after[2]!.updated_at === "2000-01-01T00:00:00.000Z", "passage 2 was rewritten");
+  assert(second.documentIds.length === 1 && second.documentIds[0] === mid.id, "documentIds must be the written row only");
+});
+
+test("pins", "a hash vector of unchanged text is embedded again", () => {
+  const db = freshDb();
+  const dir = mkdtempSync(join(tmpdir(), "chamber-skip-hash-"));
+  writeFileSync(join(dir, "note.md"), THREE_PASSAGES);
+  ingestDirectory(db, dir, {
+    embedBatch: (texts) =>
+      texts.map(() => ({
+        vector: new Float32Array(8).fill(0.1),
+        model: "local-hash-v1",
+        dims: 8,
+        kind: "hash" as const,
+      })),
+  });
+  const calls: string[][] = [];
+  const second = ingestDirectory(db, dir, {
+    embedBatch: (texts) => {
+      calls.push(texts);
+      return minilmVectors(texts);
+    },
+  });
+  assert(calls.length === 1 && calls[0]!.length === 3, JSON.stringify(calls));
+  assert(second.unchanged === 0 && second.passages === 3, JSON.stringify(second));
+  const models = db.prepare(`SELECT DISTINCT model FROM vector_embedding`).all() as { model: string }[];
+  assert(models.length === 1 && models[0]!.model === MINILM_MODEL, JSON.stringify(models));
+});
+
+test("pins", "the ingest line names kept passages only when there are some", () => {
+  assert(
+    formatIngestLine({ ingested: 2, passages: 4, unchanged: 0 }, "/vault") ===
+      "ingested 2 file(s) as 4 passage(s) from /vault",
+    "a run that kept nothing must keep the old line",
+  );
+  assert(
+    formatIngestLine({ ingested: 2, passages: 1, unchanged: 3 }, "/vault") ===
+      "ingested 2 file(s): wrote 1 passage(s), kept 3 unchanged from /vault",
+    "a run that kept passages must say wrote and kept",
+  );
+  assert(
+    formatIngestLine({ ingested: 2, passages: 4, unchanged: 0 }) ===
+      "ingested 2 file(s) as 4 passage(s)",
+    "the demo line has no path",
+  );
+  assert(
+    formatIngestLine({ ingested: 2, passages: 1, unchanged: 3 }) ===
+      "ingested 2 file(s): wrote 1 passage(s), kept 3 unchanged",
+    "the demo split has no path",
+  );
+});
+
+test("pins", "shrinking a file keeps the first id and deletes the other two", () => {
+  const db = freshDb();
+  const dir = mkdtempSync(join(tmpdir(), "chamber-skip-shrink-"));
+  const file = join(dir, "note.md");
+  writeFileSync(file, THREE_PASSAGES);
+  const first = ingestDirectory(db, dir, { embedBatch: minilmVectors });
+  const keep = first.documentIds[0]!;
+  writeFileSync(file, "# Note\n\nonly one passage now\n");
+  const second = ingestDirectory(db, dir, { embedBatch: minilmVectors });
+  const rows = db.prepare(`SELECT id FROM vector_document`).all() as { id: string }[];
+  assert(rows.length === 1 && rows[0]!.id === keep, JSON.stringify(rows));
+  assert(second.removed === 2, `removed ${second.removed}`);
+});
+
+test("pins", "the same relative path under a second root is not the first root's row", () => {
+  const db = freshDb();
+  const a = mkdtempSync(join(tmpdir(), "chamber-skip-root-a-"));
+  const b = mkdtempSync(join(tmpdir(), "chamber-skip-root-b-"));
+  writeFileSync(join(a, "note.md"), THREE_PASSAGES);
+  writeFileSync(join(b, "note.md"), THREE_PASSAGES);
+  const first = ingestDirectory(db, a, { embedBatch: minilmVectors });
+  const calls: string[][] = [];
+  const second = ingestDirectory(db, b, {
+    embedBatch: (texts) => {
+      calls.push(texts);
+      return minilmVectors(texts);
+    },
+  });
+  assert(calls.length === 1 && calls[0]!.length === 3, JSON.stringify(calls));
+  assert(second.unchanged === 0, `second root was skipped: ${second.unchanged}`);
+  const ids = db.prepare(`SELECT id FROM vector_document`).all() as { id: string }[];
+  assert(ids.length === 6, `expected two files of three, got ${ids.length}`);
+  assert(!ids.some((r) => first.documentIds.includes(r.id) && second.documentIds.includes(r.id)), "roots shared an id");
+});
+
+test("pins", "a different section number is written even when the text matches", () => {
+  const db = freshDb();
+  const dir = mkdtempSync(join(tmpdir(), "chamber-skip-section-"));
+  writeFileSync(join(dir, "note.md"), THREE_PASSAGES);
+  ingestDirectory(db, dir, { embedBatch: minilmVectors });
+  db.prepare(
+    `UPDATE vector_document SET metadata_json = json_set(metadata_json, '$.section', 99)
+     WHERE source_ref LIKE '%#p1'`,
+  ).run();
+  const calls: string[][] = [];
+  ingestDirectory(db, dir, {
+    embedBatch: (texts) => {
+      calls.push(texts);
+      return minilmVectors(texts);
+    },
+  });
+  assert(calls.length === 1 && calls[0]!.length === 1, JSON.stringify(calls));
+  const section = db
+    .prepare(`SELECT metadata_json FROM vector_document WHERE source_ref LIKE '%#p1'`)
+    .get() as { metadata_json: string };
+  const stored = (JSON.parse(section.metadata_json) as { section: number }).section;
+  assert(stored === 2, `section stayed ${stored}`);
+});
+
+test("pins", "a short batch is discarded and the kept passage stays MiniLM", () => {
+  const db = freshDb();
+  const dir = mkdtempSync(join(tmpdir(), "chamber-skip-short-"));
+  const file = join(dir, "note.md");
+  writeFileSync(file, THREE_PASSAGES);
+  ingestDirectory(db, dir, { embedBatch: minilmVectors });
+  plantUpdatedAt(db);
+  writeFileSync(
+    file,
+    THREE_PASSAGES.replace("beta body two", "beta body changed").replace(
+      "gamma body three",
+      "gamma body changed",
+    ),
+  );
+  const saved = process.env.CHAMBER_EMBEDDER;
+  resetMinilmProbe();
+  process.env.CHAMBER_EMBEDDER = "hash";
+  try {
+    const second = ingestDirectory(db, dir, {
+      embedBatch: (texts) => {
+        if (texts.length === 2) return minilmVectors(texts).slice(0, 1);
+        return minilmVectors(texts);
+      },
+    });
+    assert(typeof second.embedFallback === "string", "a short batch must be reported");
+    const models = db
+      .prepare(
+        `SELECT d.source_ref, e.model, d.updated_at
+         FROM vector_document d JOIN vector_embedding e ON e.document_id = d.id
+         ORDER BY d.source_ref`,
+      )
+      .all() as { source_ref: string; model: string; updated_at: string }[];
+    assert(models[0]!.model === MINILM_MODEL, JSON.stringify(models[0]));
+    assert(models[0]!.updated_at === "2000-01-01T00:00:00.000Z", JSON.stringify(models[0]));
+    assert(models[1]!.model === "local-hash-v1", JSON.stringify(models[1]));
+    assert(models[2]!.model === "local-hash-v1", JSON.stringify(models[2]));
+  } finally {
+    resetMinilmProbe();
+    if (saved === undefined) delete process.env.CHAMBER_EMBEDDER;
+    else process.env.CHAMBER_EMBEDDER = saved;
+  }
+});
 
 // ─── decision 3: shrinking files ─────────────────────────────────────────────
 
@@ -4933,6 +5565,10 @@ test(
     const original = "# Note\n\n## A\n\nFirst body.\n\n## B\n\nSecond body.\n";
     writeFileSync(file, original);
     const first = ingestDirectory(db, dir);
+    const idsOf = (): string => JSON.stringify(
+      db.prepare(`SELECT id FROM vector_document ORDER BY source_ref`).all(),
+    );
+    const idsBefore = idsOf();
 
     writeFileSync(file, "");
     const during = ingestDirectory(db, dir);
@@ -4943,10 +5579,10 @@ test(
     );
 
     writeFileSync(file, original);
-    const after = ingestDirectory(db, dir);
+    ingestDirectory(db, dir);
     assert(
-      JSON.stringify(after.documentIds) === JSON.stringify(first.documentIds),
-      `ids rotated across a transient empty read: ${JSON.stringify(first.documentIds)} -> ${JSON.stringify(after.documentIds)}`,
+      idsOf() === idsBefore,
+      `ids rotated across a transient empty read: ${idsBefore} -> ${idsOf()}`,
     );
   },
 );
@@ -4983,6 +5619,10 @@ test(
       const file = join(dir, "note.md");
       writeFileSync(file, original);
       const first = ingestDirectory(db, dir);
+      const idsOf = (): string => JSON.stringify(
+        db.prepare(`SELECT id FROM vector_document ORDER BY source_ref`).all(),
+      );
+      const idsBefore = idsOf();
       assert(
         first.passages === 2,
         `setup (${label}): expected 2 passages, got ${first.passages}`,
@@ -5023,10 +5663,10 @@ test(
       );
 
       writeFileSync(file, original);
-      const after = ingestDirectory(db, dir);
+      ingestDirectory(db, dir);
       assert(
-        JSON.stringify(after.documentIds) === JSON.stringify(first.documentIds),
-        `ids rotated across a transient ${label} read: ${JSON.stringify(first.documentIds)} -> ${JSON.stringify(after.documentIds)}`,
+        idsOf() === idsBefore,
+        `ids rotated across a transient ${label} read: ${idsBefore} -> ${idsOf()}`,
       );
 
       // The note is byte-identical to what the pin was minted against, so the
@@ -5817,15 +6457,18 @@ test("phase1", "P1_debt_propose_from_corpus", () => {
   }
 });
 
+// The sandbox is required unless an operator opts out, so a test that needs
+// tool code to actually run says so: `required: "0"` is the opt-out, and these
+// hosts (macOS, a CI runner without bubblewrap) have nothing that isolates.
 test("tools", "T1_sandbox_self_test", () => {
-  const r = sandboxSelfTest();
+  const r = withSandboxEnv({ required: "0" }, () => sandboxSelfTest());
   assert(r.ok, `sandbox failed: ${r.stderr || r.error}`);
   assert(r.stdout.includes("ok"), r.stdout);
 });
 
 test("tools", "T2_allowlist_echo", () => {
   const db = freshDb();
-  const r = runTool(db, "echo", ["hello-chamber"]);
+  const r = withSandboxEnv({ required: "0" }, () => runTool(db, "echo", ["hello-chamber"]));
   assert(r.allowed, r.reason);
   assert(r.sandbox?.ok, r.sandbox?.stderr);
   assert(r.sandbox!.stdout.includes("hello-chamber"), r.sandbox!.stdout);
@@ -5839,12 +6482,14 @@ test("tools", "T3_unknown_tool_blocked", () => {
 
 test("tools", "T4_synth_pass_queues", () => {
   const db = freshDb();
-  const r = synthesizeTool(db, {
-    name: "double",
-    description: "double a number",
-    source: `const n = Number(process.argv[2]||1); console.log(n*2);`,
-    risk: ["compute"],
-  });
+  const r = withSandboxEnv({ required: "0" }, () =>
+    synthesizeTool(db, {
+      name: "double",
+      description: "double a number",
+      source: `const n = Number(process.argv[2]||1); console.log(n*2);`,
+      risk: ["compute"],
+    }),
+  );
   assert(r.sandbox.ok, r.sandbox.stderr);
   assert(r.status === "queued", r.reason);
   assert(!!r.writeId, "writeId required");
@@ -5852,13 +6497,18 @@ test("tools", "T4_synth_pass_queues", () => {
 
 test("tools", "T5_synth_fail_rejects", () => {
   const db = freshDb();
-  const r = synthesizeTool(db, {
-    name: "boom",
-    description: "fails",
-    source: `process.exit(2)`,
-    risk: ["compute"],
-  });
+  // With the opt-out, so that the rejection comes from the source failing and
+  // not from the default refusing to run anything.
+  const r = withSandboxEnv({ required: "0" }, () =>
+    synthesizeTool(db, {
+      name: "boom",
+      description: "fails",
+      source: `process.exit(2)`,
+      risk: ["compute"],
+    }),
+  );
   assert(!r.sandbox.ok, "expected sandbox fail");
+  assert(r.sandbox.exitCode === 2, `the source must have run and exited 2, got ${r.sandbox.exitCode}`);
   assert(r.status === "rejected", r.status);
 });
 
@@ -5995,12 +6645,63 @@ test("tools", "a sandbox requirement spelled other than \"1\" still binds", () =
   }
 });
 
-test("tools", "an unset sandbox requirement still runs the subprocess fallback", () => {
-  const r = withSandboxEnv({ backend: "subprocess" }, () =>
-    runInSandbox({ runtime: "node", source: `console.log("ran")`, timeoutMs: 5000 }),
+test("tools", "an unset or empty sandbox requirement refuses a backend that does not isolate, and nothing runs", () => {
+  // The default used to be "run it anyway". Now unset, empty and blank all mean
+  // required, and the refusal says how to opt out.
+  const dir = mkdtempSync(join(tmpdir(), "chamber-sbx-default-"));
+  const marker = join(dir, "escaped");
+  try {
+    for (const backend of ["subprocess", "docker"]) {
+      for (const spelling of [undefined, "", "   "]) {
+        const r = withSandboxEnv({ required: spelling, backend }, () =>
+          runInSandbox({
+            runtime: "node",
+            source:
+              `import { writeFileSync } from "node:fs";\n` +
+              `writeFileSync(${JSON.stringify(marker)}, "x");\n` +
+              `console.log("ran");`,
+            timeoutMs: 5000,
+          }),
+        );
+        const label = `${backend} with CHAMBER_SANDBOX_REQUIRED ${spelling === undefined ? "unset" : JSON.stringify(spelling)}`;
+        assert(!r.ok, `${label}: must refuse`);
+        assert(!existsSync(marker), `${label}: refused, but the source still ran`);
+        assert(
+          r.error?.endsWith("Set CHAMBER_SANDBOX_REQUIRED=0 to run tool code without isolation.") === true,
+          `${label}: the refusal must end with the way out, got ${JSON.stringify(r.error)}`,
+        );
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("tools", "with the requirement unset and no backend named, nothing runs unisolated", () => {
+  const r = withSandboxEnv({}, () =>
+    runInSandbox({ runtime: "node", source: `console.log("ran")`, timeoutMs: 8000 }),
   );
-  assert(r.ok, `fallback must still work when isolation is not required: ${r.error}`);
-  assert(r.stdout.includes("ran"), r.stdout);
+  const hasBwrap = spawnSync("which", ["bwrap"], { encoding: "utf8" }).status === 0;
+  if (!hasBwrap) {
+    // This host has nothing that isolates: the default must refuse, and the
+    // source must not have produced output.
+    assert(!r.ok && !r.stdout.includes("ran"), `a host without bwrap ran the source: ${JSON.stringify(r)}`);
+    assert(r.backend === "none", `a refusal ran on no backend, got ${r.backend}`);
+  } else {
+    // Where bwrap exists the answer depends on whether it confines here. Either
+    // outcome is acceptable except an unisolated run.
+    assert(r.backend !== "subprocess", `ran as a plain subprocess: ${JSON.stringify(r)}`);
+  }
+});
+
+test("tools", "an explicit opt-out, spelled 0 false no or off in any case, runs the subprocess backend", () => {
+  for (const spelling of ["0", "false", "no", "off", "OFF", " Off ", "False"]) {
+    const r = withSandboxEnv({ required: spelling, backend: "subprocess" }, () =>
+      runInSandbox({ runtime: "node", source: `console.log("ran")`, timeoutMs: 5000 }),
+    );
+    assert(r.ok && r.stdout.includes("ran"), `${JSON.stringify(spelling)} must opt out: ${JSON.stringify(r)}`);
+    assert(r.backend === "subprocess", `${JSON.stringify(spelling)}: backend ${r.backend}`);
+  }
 });
 
 test("memory", "M1_remember_working", () => {
@@ -6140,14 +6841,20 @@ test("faculty", "F5_no_silent_pass_on_reject", () => {
 
 test("faculty", "F6_activate_requires_faculty_on_elevated", () => {
   const db = freshDb();
+  const body = "# elevated skill\n";
+  const bodyHash = sha256(body);
+  db.prepare(
+    `INSERT INTO skill_registry (id, name, body, content_hash, status, source)
+     VALUES ('skill_elev', 'skill_elev', ?, ?, 'active', 'human')`,
+  ).run(body, bodyHash);
   db.prepare(
     `INSERT INTO skill_snapshot (
        id, name, content_hash, cleared_hash, critic_clearance
-     ) VALUES (?, 'skill_elev', 'h1', 'h1', 'passed')`,
-  ).run(newId("ss"));
+     ) VALUES (?, 'skill_elev', ?, ?, 'passed')`,
+  ).run(newId("ss"), bodyHash, bodyHash);
   const blocked = tryActivateSkill(db, {
     skillId: "skill_elev",
-    currentContentHash: "h1",
+    currentContentHash: bodyHash,
     stakes: "consequential",
     riskTags: ["shell"],
   });
@@ -6156,7 +6863,7 @@ test("faculty", "F6_activate_requires_faculty_on_elevated", () => {
 
   const ok = tryActivateSkill(db, {
     skillId: "skill_elev",
-    currentContentHash: "h1",
+    currentContentHash: bodyHash,
     stakes: "routine",
     skipFaculty: true,
   });
@@ -6987,6 +7694,61 @@ test("oauth", "O2_authorize_url_resource", () => {
   assert(url.includes("code_challenge_method=S256"), url);
 });
 
+test("oauth", "O2b_authorize_url_refuses_an_endpoint_the_browser_should_not_open", () => {
+  // authorization_endpoint comes from the authorization server's metadata,
+  // which the MCP server being connected to chooses. The URL is printed and
+  // handed to `open` / `xdg-open`, which launch whatever its scheme names.
+  const build = (authorizationEndpoint: string): string =>
+    buildAuthorizeUrl({
+      authorizationEndpoint,
+      clientId: "chamber-cli",
+      redirectUri: "http://127.0.0.1:8765/callback",
+      resource: "https://mcp.example/mcp",
+      state: "st",
+      codeChallenge: "ch",
+    });
+  const refusalOf = (endpoint: string): string => {
+    try {
+      build(endpoint);
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+    return "";
+  };
+  const hostile = [
+    "file:///Applications/Calculator.app",
+    "smb://attacker.invalid/share",
+    "x-man-page://ls",
+    "javascript:alert(1)",
+    "http://attacker.invalid/authorize",
+    "http://127.0.0.1.attacker.invalid/authorize",
+    "not a url",
+  ];
+  withEnv({ CHAMBER_OAUTH_ALLOW_HTTP: undefined }, () => {
+    for (const endpoint of hostile) {
+      const message = refusalOf(endpoint);
+      assert(
+        message === "authorization_endpoint must be HTTPS (or set CHAMBER_OAUTH_ALLOW_HTTP=1 for lab)",
+        `${JSON.stringify(endpoint)} must be refused, got ${JSON.stringify(message)}`,
+      );
+    }
+    assert(build("https://auth.example/authorize").startsWith("https://auth.example/authorize?"), "https passes");
+    assert(build("http://127.0.0.1:9/authorize").startsWith("http://127.0.0.1:9/authorize?"), "loopback http passes");
+  });
+  // The lab switch allows plain http to any host. It never allowed a URL the
+  // browser hands to another application.
+  withEnv({ CHAMBER_OAUTH_ALLOW_HTTP: "1" }, () => {
+    assert(build("http://lab.example/authorize").startsWith("http://lab.example/authorize?"), "lab http passes");
+    for (const endpoint of hostile.slice(0, 4)) {
+      const message = refusalOf(endpoint);
+      assert(
+        message === "authorization_endpoint must be an http or https URL",
+        `${JSON.stringify(endpoint)} must be refused under the lab switch, got ${JSON.stringify(message)}`,
+      );
+    }
+  });
+});
+
 test("oauth", "O3_token_store_roundtrip", () => {
   const db = freshDb();
   const res = normalizeResourceUrl("https://mcp.example.com/mcp/");
@@ -7651,12 +8413,141 @@ test("discord", "D5_attachment_meta_only", () => {
 });
 
 test("discord", "D6_talk_allowlist", () => {
-  delete process.env.CHAMBER_DISCORD_ALLOWED_USERS;
-  assert(canDiscordTalk("anyone"));
-  process.env.CHAMBER_DISCORD_ALLOWED_USERS = "u1";
-  assert(canDiscordTalk("u1"));
-  assert(!canDiscordTalk("u2"));
-  delete process.env.CHAMBER_DISCORD_ALLOWED_USERS;
+  // Fail closed: an empty list used to mean "anyone may talk to the bot".
+  const savedPrimary = process.env.CHAMBER_DISCORD_ALLOWED_USERS;
+  const savedLegacy = process.env.DISCORD_ALLOWED_USERS;
+  try {
+    delete process.env.CHAMBER_DISCORD_ALLOWED_USERS;
+    delete process.env.DISCORD_ALLOWED_USERS;
+    assert(!canDiscordTalk("anyone"), "an unset list means nobody may talk");
+    process.env.CHAMBER_DISCORD_ALLOWED_USERS = "";
+    assert(!canDiscordTalk("anyone"), "an empty list means nobody may talk");
+    process.env.CHAMBER_DISCORD_ALLOWED_USERS = " , ";
+    assert(!canDiscordTalk("anyone"), "a list of blanks means nobody may talk");
+    process.env.CHAMBER_DISCORD_ALLOWED_USERS = "u1, u3 ,";
+    assert(canDiscordTalk("u1"), "a listed user may talk");
+    assert(canDiscordTalk("u3"), "entries are trimmed");
+    assert(!canDiscordTalk("u2"), "an unlisted user may not");
+    delete process.env.CHAMBER_DISCORD_ALLOWED_USERS;
+    process.env.DISCORD_ALLOWED_USERS = "legacy1";
+    assert(canDiscordTalk("legacy1"), "the legacy variable still works when the new one is unset");
+  } finally {
+    if (savedPrimary === undefined) delete process.env.CHAMBER_DISCORD_ALLOWED_USERS;
+    else process.env.CHAMBER_DISCORD_ALLOWED_USERS = savedPrimary;
+    if (savedLegacy === undefined) delete process.env.DISCORD_ALLOWED_USERS;
+    else process.env.DISCORD_ALLOWED_USERS = savedLegacy;
+  }
+});
+
+test("telegram", "T1_talk_allowlist_fails_closed", () => {
+  // The Telegram gateway had no talk gate: anyone who found the bot could
+  // drive a turn, spend the model budget and write observations.
+  const saved = process.env.CHAMBER_TELEGRAM_ALLOWED_USERS;
+  try {
+    delete process.env.CHAMBER_TELEGRAM_ALLOWED_USERS;
+    assert(!canTelegramTalk("111"), "an unset list means nobody may talk");
+    process.env.CHAMBER_TELEGRAM_ALLOWED_USERS = "";
+    assert(!canTelegramTalk("111"), "an empty list means nobody may talk");
+    process.env.CHAMBER_TELEGRAM_ALLOWED_USERS = " , ";
+    assert(!canTelegramTalk("111"), "a list of blanks means nobody may talk");
+    process.env.CHAMBER_TELEGRAM_ALLOWED_USERS = "111, 333 ,";
+    assert(canTelegramTalk("111"), "a listed user may talk");
+    assert(canTelegramTalk("333"), "entries are trimmed");
+    assert(!canTelegramTalk("222"), "an unlisted user may not");
+    assert(!canTelegramTalk(undefined), "a message with no sender may not");
+  } finally {
+    if (saved === undefined) delete process.env.CHAMBER_TELEGRAM_ALLOWED_USERS;
+    else process.env.CHAMBER_TELEGRAM_ALLOWED_USERS = saved;
+  }
+});
+
+/** A TelegramGateway whose Bot API is one canned batch of updates, then nothing. */
+class CannedTelegram extends TelegramGateway {
+  batch: unknown[];
+  polls = 0;
+  sent: { chatId: string; text: string }[] = [];
+  constructor(batch: unknown[]) {
+    super("TESTTOKEN-not-real");
+    this.batch = batch;
+  }
+  protected override api(method: string, body?: Record<string, unknown>): unknown {
+    if (method === "sendMessage") {
+      this.sent.push({ chatId: String(body?.chat_id), text: String(body?.text) });
+      return { ok: true };
+    }
+    if (method === "getUpdates") {
+      this.polls += 1;
+      if (this.polls === 1) return { ok: true, result: this.batch };
+      void this.stop();
+      return { ok: true, result: [] };
+    }
+    throw new Error(`unexpected Bot API method ${method}`);
+  }
+}
+
+test("telegram", "T2_the_poll_loop_never_hands_an_unlisted_sender_to_the_turn", async () => {
+  // Drives the real start() loop, which both the gateway runner and the
+  // plugin use. The guard has to fire before onMessage: that callback is the
+  // gated turn, and the turn writes an observation before it replies.
+  const update = (id: number, from: number | undefined, chatType: string): Record<string, unknown> => ({
+    update_id: id,
+    message: {
+      message_id: id,
+      text: `hello ${id}`,
+      chat: { id: 9000 + id, type: chatType },
+      ...(from === undefined ? {} : { from: { id: from } }),
+    },
+  });
+  await withEnvAsync({ CHAMBER_TELEGRAM_ALLOWED_USERS: "111" }, async () => {
+    const gw = new CannedTelegram([
+      update(1, 111, "private"), // listed: reaches the turn
+      update(2, 222, "private"), // unlisted, private chat: refused, and told
+      update(3, 222, "group"), // unlisted, group: refused silently
+      update(4, undefined, "channel"), // no sender: refused silently
+    ]);
+    const turns: string[] = [];
+    await gw.start(async (msg) => {
+      turns.push(`${msg.userId}:${msg.text}`);
+      return "turn reply";
+    });
+    assert(JSON.stringify(turns) === JSON.stringify(["111:hello 1"]), `turns: ${JSON.stringify(turns)}`);
+    assert(
+      JSON.stringify(gw.sent) ===
+        JSON.stringify([
+          { chatId: "9001", text: "turn reply" },
+          { chatId: "9002", text: TELEGRAM_TALK_REFUSAL },
+        ]),
+      `sent: ${JSON.stringify(gw.sent)}`,
+    );
+  });
+  await withEnvAsync({ CHAMBER_TELEGRAM_ALLOWED_USERS: undefined }, async () => {
+    const gw = new CannedTelegram([update(5, 111, "private")]);
+    let reached = false;
+    await gw.start(async () => {
+      reached = true;
+      return "x";
+    });
+    assert(!reached, "with no list set, nobody reaches the turn");
+  });
+});
+
+test("slack", "S_talk_allowlist_fails_closed", () => {
+  const saved = process.env.CHAMBER_SLACK_ALLOWED_USERS;
+  try {
+    delete process.env.CHAMBER_SLACK_ALLOWED_USERS;
+    assert(!canSlackTalk("U1"), "an unset list means nobody may talk");
+    process.env.CHAMBER_SLACK_ALLOWED_USERS = "";
+    assert(!canSlackTalk("U1"), "an empty list means nobody may talk");
+    process.env.CHAMBER_SLACK_ALLOWED_USERS = " , ";
+    assert(!canSlackTalk("U1"), "a list of blanks means nobody may talk");
+    process.env.CHAMBER_SLACK_ALLOWED_USERS = "U1, U3 ,";
+    assert(canSlackTalk("U1"), "a listed user may talk");
+    assert(canSlackTalk("U3"), "entries are trimmed");
+    assert(!canSlackTalk("U2"), "an unlisted user may not");
+  } finally {
+    if (saved === undefined) delete process.env.CHAMBER_SLACK_ALLOWED_USERS;
+    else process.env.CHAMBER_SLACK_ALLOWED_USERS = saved;
+  }
 });
 
 test("discord", "D7_chunk", () => {
@@ -7938,8 +8829,12 @@ test(
     });
     const forgedId = "vdoc_forged_by_the_model";
     const forgedHash = "a".repeat(64);
+    // The forged identifiers ride on their own cited line. On one line with the
+    // real claim, the support check (claim_support.ts) now withholds the pin
+    // from the whole line — it names specifics the passage does not hold —
+    // and the "real pin still commits" control below would test nothing.
     const fake = async () =>
-      `The audit store is SQLite. [1] refId=${forgedId} snapshotHash=${forgedHash}`;
+      `The audit store is SQLite. [1]\nrefId=${forgedId} snapshotHash=${forgedHash} [1]`;
     const r = await runAsk(db, "audit store", {
       complete: fake,
       model: "local-hash-v1",
@@ -8264,6 +9159,1754 @@ test("pins", "citedIndices dedupes, preserves order, and ignores non-citations",
   );
 });
 
+// ─── claim support: cited passages must contain the claim's specifics ────────
+
+test("pins", "specificTerms reads numbers, names and domains, not citations or connectives", () => {
+  const t = specificTerms(
+    "However, **Kingroon** sells 1,210 spools at $9.50 on Amazon.ae and 3DPrintU.ae [2].",
+  );
+  const got = JSON.stringify(t);
+  assert(t.includes("Amazon.ae") && t.includes("3DPrintU.ae"), `domains whole: ${got}`);
+  assert(!t.includes("Amazon"), `a domain must not also yield its first label as a name: ${got}`);
+  assert(t.includes("1210") && t.includes("9.50"), `numbers, separators dropped: ${got}`);
+  assert(t.includes("Kingroon"), `bold markup must not hide a name: ${got}`);
+  assert(!t.includes("However"), `a connective is not a name: ${got}`);
+  assert(!t.includes("2"), `a citation number is not a claim about the source: ${got}`);
+});
+
+test("pins", "missingTerms matches on boundaries, not substrings", () => {
+  const passage = "Kingroon sells 1210 spools at $900 in Moonlight Mall, 2090 edition.";
+  assert(missingTerms("It costs $900 [1]", [passage]).length === 0, "exact number");
+  assert(
+    JSON.stringify(missingTerms("It costs $90 [1]", [passage])) === '["90"]',
+    "90 must not be found inside 900 or 2090",
+  );
+  assert(missingTerms("They sold 1,210 spools", [passage]).length === 0, "1,210 == 1210");
+  assert(missingTerms("KINGROON spools", [passage]).length === 0, "names are case-insensitive");
+  assert(
+    JSON.stringify(missingTerms("Made on the Moon", [passage])) === '["Moon"]',
+    "Moon must not be found inside Moonlight",
+  );
+  assert(
+    missingTerms("Sold by Kingroon", ["unrelated", passage]).length === 0,
+    "any cited passage can supply a term",
+  );
+});
+
+test("pins", "missingTerms: the false flags measured on the vault stay fixed", () => {
+  // Each line is a real claim from the 2026-09-26 eval that the first version
+  // flagged although its cited passage says exactly that.
+  const cases: [string, string][] = [
+    ["Pi 0.84.4 extension API, Python 3.14 [2]", "TypeScript (Pi 0.84.4 extension API), Python 3.14"],
+    ["an API server bound to 127.0.0.1:8642 [1]", "API server on 127.0.0.1:8642 behind a bearer"],
+    ["Soap Making & Forming / Handicraft workshops (9609019) [5]", "| 9609019 | Soap Making & FormingHandicraft workshops | ✓ |"],
+    ["Educational Services (8890006) [6]", "| 8890006 | Educational ServicesEducation | ✓ |"],
+  ];
+  for (const [claim, passage] of cases) {
+    const m = missingTerms(claim, [passage]);
+    assert(m.length === 0, `${JSON.stringify(claim)} flagged ${JSON.stringify(m)}`);
+  }
+  // Inflected and joined names, found in review: each part is in the passage.
+  const names = "Kingroon PLA sells on AliExpress. A Coca-Cola can.";
+  // "two Kingroons" is flagged on purpose: the plural fallback that passed it
+  // also turned `Mars` into `Mar`, satisfied by a passage's "Mar 5". A false
+  // flag on a plural costs an ALLOWED; the fallback certified a fabrication.
+  for (const claim of ["buy Kingroon's PLA", "buy Kingroon’s PLA", "the AliExpress-Kingroon deal", "a Coca-Cola can"]) {
+    const m = missingTerms(claim, [names]);
+    assert(m.length === 0, `${JSON.stringify(claim)} flagged ${JSON.stringify(m)}`);
+  }
+  // The fallbacks must not make an absent name present.
+  assert(
+    JSON.stringify(missingTerms("the AliExpress-Tesla deal", [names])) === '["AliExpress-Tesla"]',
+    "a join with one absent part stays missing",
+  );
+  assert(
+    JSON.stringify(missingTerms("buy Tesla's PLA", [names])) === `["Tesla's"]`,
+    "an absent possessive stays missing",
+  );
+  // And the same machinery still sees a wrong version or address.
+  assert(
+    JSON.stringify(missingTerms("Pi 0.84.5 [2]", ["Pi 0.84.4 and 0.84.45"])) === '["0.84.5"]',
+    "a different version must be missing, not found as a prefix",
+  );
+  assert(
+    JSON.stringify(missingTerms("bound to 127.0.0.2 [1]", ["127.0.0.1"])) === '["127.0.0.2"]',
+    "a different address must be missing",
+  );
+});
+
+test("pins", "runAsk withholds pins from a claim whose specifics its passage lacks", async () => {
+  const db = freshDb();
+  upsertDocument(db, {
+    sourceKind: "vault_page",
+    sourceRef: "notes/filament.md",
+    title: "Filament",
+    body: "Kingroon PLA sells for about $9 per kg on AliExpress and ships to Dubai.",
+    model: "local-hash-v1",
+  });
+  const fake = async () =>
+    [
+      "Kingroon PLA is about $9 per kg on AliExpress. [1]",
+      "Kingroon filament is made on the Moon and is $900 per kg. [1]",
+    ].join("\n");
+  const r = await runAsk(db, "Kingroon price", { complete: fake, model: "local-hash-v1" });
+  const [ok, bad] = r.claims;
+  assert(ok!.status === "ALLOWED" && ok!.citedRefs.length === 1, `control: ${JSON.stringify(ok)}`);
+  assert(bad!.status === "DEBT", `fabricated specifics must not certify: ${JSON.stringify(bad)}`);
+  assert(bad!.citedRefs.length === 0, "no citation may be rendered for it");
+  const reason = bad!.rejected[0]?.reason ?? "";
+  assert(
+    reason.startsWith("terms_absent:") && reason.includes("Moon") && reason.includes("900"),
+    `the missing terms must be named: ${reason}`,
+  );
+  // The state that matters: only the faithful claim left a pin in the ledger.
+  const pins = db.prepare(`SELECT count(*) n FROM belief_source`).get() as { n: number };
+  assert(pins.n === 1, `exactly one belief_source row expected, got ${pins.n}`);
+
+  const strict = await runAsk(db, "Kingroon price", {
+    complete: async () => "Kingroon filament ships from Mars and is $900 per kg. [1]",
+    model: "local-hash-v1",
+    strict: true,
+  });
+  assert(
+    strict.claims[0]!.status === "REFUSED",
+    `strict must refuse it, got ${JSON.stringify(strict.claims[0])}`,
+  );
+});
+
+test("pins", "the support check holds at the commit, for every caller that passes sources", () => {
+  // runAsk used to be the only place the check ran. enforceReplyContract (turn,
+  // server, Discord, Slack, gateway) accepts `sources` and never ran it, so a
+  // caller that passed them would certify fabricated specifics.
+  const db = freshDb();
+  const doc = upsertDocument(db, {
+    sourceKind: "vault_page",
+    sourceRef: "notes/filament.md",
+    title: "Filament",
+    body: "Kingroon PLA sells for about $9 per kg on AliExpress.",
+    model: "local-hash-v1",
+  });
+  const snapshotHash = verifyPin(db, { kind: "vault_page", refId: doc.id, snapshotHash: "" })
+    .actualHash!;
+  const sources = [{ kind: "vault_page" as const, refId: doc.id, snapshotHash }];
+
+  const ok = enforceClaimContract(
+    db,
+    { kind: "assertion", text: "Kingroon PLA is about $9 per kg on AliExpress." },
+    { sources },
+  );
+  assert(ok.status === "ALLOWED", `control: ${JSON.stringify(ok)}`);
+
+  const reply = enforceReplyContract(
+    db,
+    "Kingroon filament is made on the Moon and is $900 per kg.\nKingroon PLA: shipped from Mars.",
+    { sources },
+  );
+  for (const r of reply.results) {
+    assert(r.status !== "ALLOWED", `fabricated specifics certified: ${JSON.stringify(r)}`);
+    assert(
+      (r.rejectedSources ?? []).some((x) => x.reason.startsWith("terms_absent:")),
+      `the missing terms must be named: ${JSON.stringify(r)}`,
+    );
+  }
+  const strict = enforceClaimContract(
+    db,
+    { kind: "assertion", text: "Kingroon filament is made on the Moon and is $900 per kg." },
+    { sources, strict: true },
+  );
+  assert(strict.status === "REFUSED", `strict: ${JSON.stringify(strict)}`);
+  assert(
+    (strict.rejectedSources ?? []).some((x) => x.reason.startsWith("terms_absent:")),
+    `a strict refusal must still say why: ${JSON.stringify(strict)}`,
+  );
+});
+
+// ─── a retrieved piece of a split section brings the rest of it ─────────────
+
+/**
+ * A section over the passage budget is split, and retrieval can rank one piece
+ * and not the others. Measured on the vault, 2026-09-26: the filament note's
+ * Tier 1 table was split so its header, Eryone and Geeetech sat in p32 and
+ * Elegoo alone in p33; retrieval returned p33, and every answer named 4 of the
+ * 8 brands the note lists. 8,242 of 18,755 sections in the vault are split.
+ */
+function splitTableVault(rows: number): { dir: string; brands: string[] } {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-siblings-"));
+  const brands = Array.from({ length: rows }, (_, i) => `Brand${String.fromCharCode(65 + i)}x`);
+  const table = [
+    "| Brand | Channel | Price | Range |",
+    "|-------|---------|-------|-------|",
+    ...brands.map(
+      (b, i) =>
+        `| **${b}** | Amazon.ae plus AliExpress official store | $${10 + i}-${20 + i} | PLA PETG ABS ASA TPU nylon carbon fibre silk matte |`,
+    ),
+  ].join("\n");
+  writeFileSync(join(dir, "filament.md"), `# Filament\n\n## Tier 1\n\n${table}\n\n## Other\n\nUnrelated closing note.\n`);
+  return { dir, brands };
+}
+
+test("pins", "runAsk shows every piece of a split section a retrieved piece belongs to", async () => {
+  const { dir, brands } = splitTableVault(12);
+  const db = freshDb();
+  ingestDirectory(db, dir, { embedBatch: (texts) => embedLocalBatch(texts, "hash") });
+  const pieces = db
+    .prepare(`SELECT source_ref AS r FROM vector_document WHERE title LIKE '%Tier 1'`)
+    .all() as { r: string }[];
+  assert(pieces.length >= 2, `precondition: the table must be split, got ${pieces.length} piece(s)`);
+
+  let prompt = "";
+  const r = await runAsk(db, "Brand table Tier 1 PLA", {
+    k: 1,
+    model: "local-hash-v1",
+    complete: async (p) => {
+      prompt = p;
+      return "BrandAx is sold on Amazon.ae. [1]";
+    },
+  });
+  for (const b of brands) assert(prompt.includes(b), `${b} never reached the model`);
+  assert(
+    r.passages.length === pieces.length,
+    `expected the ${pieces.length} pieces as passages, got ${r.passages.length}`,
+  );
+  // Each piece is its own numbered, pinned passage: a claim from a sibling
+  // cites it and verifies like any other.
+  const last = brands[brands.length - 1]!;
+  const n = r.passages.find((p) => {
+    const body = (db.prepare(`SELECT body FROM vector_document WHERE id = ?`).get(p.documentId) as { body: string }).body;
+    return body.includes(last);
+  })!.index;
+  const cited = await runAsk(db, "Brand table Tier 1 PLA", {
+    k: 1,
+    model: "local-hash-v1",
+    complete: async () => `${last} is sold on Amazon.ae. [${n}]`,
+  });
+  assert(cited.claims[0]!.status === "ALLOWED", `a sibling citation must verify: ${JSON.stringify(cited.claims[0])}`);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pins", "sibling expansion stays inside one file, one root, and its cap", async () => {
+  const a = splitTableVault(12);
+  const b = splitTableVault(12); // same relative path and titles, different root
+  const db = freshDb();
+  ingestDirectory(db, a.dir, { embedBatch: (texts) => embedLocalBatch(texts, "hash") });
+  ingestDirectory(db, b.dir, { embedBatch: (texts) => embedLocalBatch(texts, "hash") });
+  const r = await runAsk(db, "Brand table Tier 1 PLA", {
+    k: 1,
+    model: "local-hash-v1",
+    complete: async () => "x",
+  });
+  const roots = new Set(
+    r.passages.map(
+      (p) =>
+        (JSON.parse(
+          (db.prepare(`SELECT metadata_json AS m FROM vector_document WHERE id = ?`).get(p.documentId) as { m: string }).m,
+        ) as { ingestRoot: string }).ingestRoot,
+    ),
+  );
+  assert(roots.size === 1, `siblings must come from the hit's own root, got ${[...roots].join(", ")}`);
+  rmSync(a.dir, { recursive: true, force: true });
+  rmSync(b.dir, { recursive: true, force: true });
+
+  // The cap: a section cut into more pieces than it allows says so.
+  const big = splitTableVault(40);
+  const db2 = freshDb();
+  ingestDirectory(db2, big.dir, { embedBatch: (texts) => embedLocalBatch(texts, "hash") });
+  const total = (db2.prepare(`SELECT count(*) n FROM vector_document WHERE title LIKE '%Tier 1'`).get() as { n: number }).n;
+  // Announced only when the answer cites the section that was cut: on the
+  // vault the cap was hit on 9 of 10 questions, and a note on every answer is
+  // a note nobody reads.
+  const quiet = await runAsk(db2, "Brand table Tier 1 PLA", { k: 1, model: "local-hash-v1", complete: async () => "x" });
+  assert(total > quiet.passages.length, `precondition: ${total} pieces must exceed the cap, showed ${quiet.passages.length}`);
+  assert(
+    !(quiet.note ?? "").includes("not shown"),
+    `an answer citing nothing from a capped section must not be told it is partial: ${JSON.stringify(quiet.note)}`,
+  );
+  const r2 = await runAsk(db2, "Brand table Tier 1 PLA", {
+    k: 1,
+    model: "local-hash-v1",
+    complete: async () => "The table lists filament brands. [1]",
+  });
+  assert(
+    (r2.note ?? "").includes("not shown"),
+    `an answer citing a capped section must be told, got ${JSON.stringify(r2.note)}`,
+  );
+  rmSync(big.dir, { recursive: true, force: true });
+});
+
+/** A passage row for withSiblings, inserted directly (review repros, 2026-09-26). */
+function sibRow(
+  db: DatabaseSync,
+  ref: string,
+  title: string,
+  root = "/r",
+  body = `body of ${ref}`,
+  section: string | number = title,
+): { documentId: string; sourceRef: string; title: string; body: string; snapshotHash: string; sourceKind: string } {
+  const r = upsertDocument(db, {
+    sourceKind: "vault_page",
+    sourceRef: ref,
+    title,
+    body,
+    metadata: { ingestRoot: root, section },
+    model: "local-hash-v1",
+  });
+  const row = db
+    .prepare(`SELECT snapshot_hash AS h FROM vector_document WHERE id = ?`)
+    .get(r.id) as { h: string };
+  return { documentId: r.id, sourceRef: ref, title, body, snapshotHash: row.h, sourceKind: "vault_page" };
+}
+
+test("pins", "siblings: a file whose name starts with `path#p` is another file", () => {
+  const db = freshDb();
+  const hit = sibRow(db, "a#p1", "H");
+  sibRow(db, "a#p2", "H");
+  sibRow(db, "a#pfoo#p1", "H");
+  sibRow(db, "a#p1.md#p0", "H");
+  const refs = withSiblings(db, [hit], 4).passages.map((p) => p.sourceRef);
+  assert(JSON.stringify(refs) === '["a#p1","a#p2"]', `only a#p1..pN are siblings, got ${JSON.stringify(refs)}`);
+});
+
+test("pins", "siblings: two hits in one section are one contiguous, exactly-counted section", () => {
+  const db = freshDb();
+  const c = Array.from({ length: 6 }, (_, i) => sibRow(db, `c.md#p${i + 1}`, "C"));
+  const order = withSiblings(db, [c[4]!, c[1]!], 8).passages.map((p) => p.sourceRef!);
+  const nums = order.map((r) => Number(r.split("#p")[1]));
+  assert(
+    nums.every((n, i) => i === 0 || n > nums[i - 1]!) && order.includes("c.md#p2") && order.includes("c.md#p5"),
+    `one section, file order, both hits shown: ${order.join(" ")}`,
+  );
+
+  // Double counting: 20 pieces, hits at both ends, room for 10.
+  const b = Array.from({ length: 20 }, (_, i) => sibRow(db, `b.md#p${i + 1}`, "B"));
+  const e4 = withSiblings(db, [b[0]!, b[19]!], 5);
+  const shown = e4.passages.length;
+  const told = e4.omittedFromCited([b[0]!.documentId, b[19]!.documentId]);
+  assert(told === 20 - shown, `omitted must be the true count ${20 - shown}, got ${told}`);
+
+  // Silence: a front hit eats the cap; the section the answer cites is cut.
+  const x = [sibRow(db, "x.md#p1", "S"), ...Array.from({ length: 5 }, (_, i) => sibRow(db, `x.md#p${i + 2}`, "S"))];
+  const s = Array.from({ length: 6 }, (_, i) => sibRow(db, `s.md#p${i + 1}`, "T"));
+  const e = withSiblings(db, [x[0]!, s[2]!, s[3]!], 3);
+  const shownS = e.passages.filter((p) => p.sourceRef?.startsWith("s.md")).length;
+  const cut = e.omittedFromCited([s[3]!.documentId]);
+  assert(cut === 6 - shownS, `citing a cut section must report ${6 - shownS} missing, got ${cut}`);
+});
+
+test("pins", "siblings: two sections under the same heading are two sections", () => {
+  // Round-2 review repro. A daily log with eight `## Entry` sections stores
+  // eight rows sharing one title; keyed by title they were one "section", so
+  // a hit on one pulled in unrelated entries and reported 3 pieces "cut" when
+  // nothing was split. A section's pieces are one unbroken run of #pN.
+  const db = freshDb();
+  const rows = Array.from({ length: 8 }, (_, i) => sibRow(db, `log.md#p${i * 2}`, "log › Entry", "/r", `entry ${i}`, i * 2));
+  for (let i = 0; i < 8; i++) sibRow(db, `log.md#p${i * 2 + 1}`, "log › Other");
+  const e = withSiblings(db, [rows[3]!], 8);
+  assert(
+    e.passages.length === 1,
+    `a section that is not split has no siblings, got ${JSON.stringify(e.passages.map((p) => p.sourceRef))}`,
+  );
+  assert(e.omittedFromCited([rows[3]!.documentId]) === 0, "nothing was cut");
+
+  // A real split next to a same-titled but separate section.
+  const a = [sibRow(db, "n.md#p0", "n › Status"), sibRow(db, "n.md#p1", "n › Status")];
+  sibRow(db, "n.md#p2", "n › Other");
+  const far = sibRow(db, "n.md#p3", "n › Status", "/r", "body of n.md#p3", "n › Status (second)");
+  const e2 = withSiblings(db, [a[0]!], 8);
+  const refs = e2.passages.map((p) => p.sourceRef);
+  assert(JSON.stringify(refs) === '["n.md#p0","n.md#p1"]', `only the run the hit is in: ${JSON.stringify(refs)}`);
+  assert(!refs.includes(far.sourceRef), "a later section with the same heading is another section");
+});
+
+test("pins", "siblings: consecutive same-heading sections in a real note stay separate", async () => {
+  // Round-3 review repro: one daily log with eight consecutive `## Entry`
+  // sections ingests as p0..p7, all titled alike, one unbroken run — so title
+  // plus adjacency merged them all. Only the chunker knows where a section
+  // ends; it now records a section number that sibling expansion keys on.
+  const dir = mkdtempSync(join(tmpdir(), "chamber-daily-"));
+  const entries = Array.from({ length: 8 }, (_, i) => `## Entry\n\nTopic${i} notes for the day about item${i}.`);
+  writeFileSync(join(dir, "log.md"), `# Log\n\n${entries.join("\n\n")}\n`);
+  const db = freshDb();
+  ingestDirectory(db, dir, { embedBatch: (texts) => embedLocalBatch(texts, "hash") });
+  const rows = db
+    .prepare(`SELECT id, source_ref AS r FROM vector_document ORDER BY source_ref`)
+    .all() as { id: string; r: string }[];
+  assert(rows.length === 8, `setup: eight entries, got ${rows.length}`);
+  const r = await runAsk(db, "Topic3 notes item3", {
+    k: 1,
+    model: "local-hash-v1",
+    complete: async () => "The day covered one topic. [1]",
+  });
+  const shown = r.passages.map((p) => p.sourceRef ?? "");
+  assert(shown.length === 1, `an unsplit entry has no siblings, got ${JSON.stringify(shown)}`);
+  assert(!(r.note ?? "").includes("not shown"), `nothing was cut: ${JSON.stringify(r.note)}`);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pins", "siblings: a row ingested before section numbers gets no expansion", () => {
+  const db = freshDb();
+  const mk = (ref: string): ReturnType<typeof sibRow> => {
+    const r = upsertDocument(db, { sourceKind: "vault_page", sourceRef: ref, title: "T", body: ref, metadata: { ingestRoot: "/r" }, model: "local-hash-v1" });
+    const h = (db.prepare(`SELECT snapshot_hash AS h FROM vector_document WHERE id = ?`).get(r.id) as { h: string }).h;
+    return { documentId: r.id, sourceRef: ref, title: "T", body: ref, snapshotHash: h, sourceKind: "vault_page" };
+  };
+  const a = mk("old.md#p0");
+  mk("old.md#p1");
+  const e = withSiblings(db, [a], 8);
+  assert(e.passages.length === 1, `no section number, no guessing: ${JSON.stringify(e.passages.map((p) => p.sourceRef))}`);
+});
+
+test("pins", "siblings: passage numbers never pass what a citation can name", () => {
+  const db = freshDb();
+  const hits = Array.from({ length: 60 }, (_, i) => sibRow(db, `h${i}.md#p1`, `T${i}`));
+  for (let i = 0; i < 60; i++) sibRow(db, `h${i}.md#p2`, `T${i}`);
+  const n = withSiblings(db, hits, 60).passages.length;
+  assert(n <= 99, `citedIndices reads [1]..[99]; ${n} passages would leave some uncitable`);
+});
+
+test("pins", "the missed-exact note does not report a passage the model was shown", async () => {
+  const db = freshDb();
+  sibRow(db, "f.md#p1", "Notes > Section", "/r", "Printer filament brands table: Elegoo, Eryone.");
+  sibRow(db, "f.md#p2", "Notes > Section", "/r", "More rows. Elegoo zqxwvtoken appears here.");
+  const r = await runAsk(db, "printer filament brands table zqxwvtoken", {
+    k: 1,
+    model: "local-hash-v1",
+    complete: async () => "Elegoo is listed. [2]",
+  });
+  const shown = r.passages.map((p) => p.sourceRef);
+  assert(shown.includes("f.md#p2"), `precondition: p2 shown as a sibling, got ${JSON.stringify(shown)}`);
+  assert(
+    !(r.note ?? "").includes("f.md#p2"),
+    `a shown passage must not be reported as missed: ${JSON.stringify(r.note)}`,
+  );
+});
+
+test("pins", "claim support: round-2 review cases", () => {
+  const passage = "Kingroon PLA sells for about $9 per kg. Population 1,000 million. Growth was 12 points.";
+  // Escapes: a name after an abbreviation, and scale suffixes that reduced to a bare number.
+  for (const e of ["Kingroon PLA, e.g. Tesla, is sold [1]", "sold vs. Tesla [1]", "made by Dr. Tesla [1]", "Revenue hit $9m [1]", "sold 9 lakh units [1]", "it grew 9% [1]"]) {
+    assert(missingTerms(e, [passage]).length > 0, `${JSON.stringify(e)} must not pass`);
+  }
+  // Faithful: the passage's own number with its scale word.
+  const same = missingTerms("Population 1,000 million [1]", [passage]);
+  assert(same.length === 0, `an exact copy was flagged ${JSON.stringify(same)}`);
+});
+
+test("pins", "claim support: a number with a unit or scale is found on digit boundaries only", () => {
+  // Round-3 review, 2026-09-26: once `%`, `m`, `lakh` and scale words stayed
+  // attached, the term was matched as a word — and `.` is a word edge, so
+  // "5%" was found in "0.5%" and "5 million" in "2.5 million": a tenfold
+  // error certified. Every number-led term now uses the digit-boundary rule.
+  const pairs: [string, string][] = [
+    ["Margin is 5% [1]", "Margin is 0.5%."],
+    ["Margin is 5% [1]", "Margin is 12.5%."],
+    ["Revenue $5m [1]", "Revenue $2.5m."],
+    ["sold 5 lakh [1]", "sold 2.5 lakh."],
+    ["sold 5 million [1]", "sold 2.5 million."],
+    ["sold 5 million [1]", "sold 1,5 million."],
+    ["sold 5k [1]", "sold 2.5k."],
+  ];
+  for (const [claim, passage] of pairs) {
+    const m = missingTerms(claim, [passage]);
+    assert(m.length > 0, `${JSON.stringify(claim)} must not be satisfied by ${JSON.stringify(passage)}`);
+  }
+  for (const [claim, passage] of [["grew 9% [1]", "grew 9 %."], ["grew 9 % [1]", "grew 9%."], ["hit 5 million [1]", "hit 5 million users"]] as [string, string][]) {
+    const m = missingTerms(claim, [passage]);
+    assert(m.length === 0, `${JSON.stringify(claim)} vs ${JSON.stringify(passage)} flagged ${JSON.stringify(m)}`);
+  }
+});
+
+test("pins", "claim support: round-4 review — units, digit-led names", () => {
+  // 67263a9 sent every digit-led term down the number path with an optional
+  // space before any suffix: metres certified millions, and names like
+  // 3DPrintU lost their word edge and their possessive/hyphen handling.
+  const escapes: [string, string][] = [
+    ["Revenue $5m [1]", "The rod is 5 m long."],
+    ["Revenue $5m [1]", "Speed 5 M/s"],
+    ["Uses 3M tape [1]", "Uses 3 m tape"],
+    ["Brand 9XFabs [1]", "brand 9 xfabs"],
+    ["Sold via 3DPrintU [1]", "Sold via Buy3DPrintU"],
+    ["Brand 9XFabs [1]", "brand A9XFabs"],
+  ];
+  for (const [c, p] of escapes) {
+    assert(missingTerms(c, [p]).length > 0, `${JSON.stringify(c)} must not be satisfied by ${JSON.stringify(p)}`);
+  }
+  const faithful: [string, string][] = [
+    ["Sold via 3DPrintU's store [1]", "Sold via 3DPrintU store"],
+    ["the 9XFabs-Kingroon deal [1]", "9XFabs and Kingroon"],
+    ["grew 9 % [1]", "grew 9%."],
+    ["hit 5 million [1]", "hit 5 million users"],
+    ["Revenue $5m [1]", "Revenue $5m in Q3"],
+  ];
+  for (const [c, p] of faithful) {
+    const m = missingTerms(c, [p]);
+    assert(m.length === 0, `${JSON.stringify(c)} vs ${JSON.stringify(p)} flagged ${JSON.stringify(m)}`);
+  }
+});
+
+/**
+ * A second connection to the same file, and a wrapper over the first that
+ * runs `interleave` at a chosen statement. SQLite serialises writers across
+ * connections, so this is how "another writer lands between the check and the
+ * write" is made to happen in one process — a single connection cannot race
+ * itself, and a test that never forces the window passes against broken code
+ * (VIGIL CODE-001).
+ */
+function interleaved(
+  db: DatabaseSync,
+  when: (method: "prepare" | "exec", sql: string) => boolean,
+  interleave: () => void,
+): DatabaseSync {
+  let fired = false;
+  return new Proxy(db, {
+    get(target, prop) {
+      // Read against the real handle: node:sqlite's getters (isTransaction)
+      // throw "Illegal invocation" when their receiver is the proxy.
+      const v = Reflect.get(target, prop, target) as unknown;
+      if ((prop === "prepare" || prop === "exec") && typeof v === "function") {
+        return (sql: string) => {
+          if (!fired && when(prop, sql)) {
+            fired = true;
+            interleave();
+          }
+          return (v as (s: string) => unknown).call(target, sql);
+        };
+      }
+      return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+    },
+  });
+}
+
+test("pins", "debt payment verifies and writes its pin under one lock", () => {
+  // VIGIL DATA-002: proposeDebtPayment ran verifyPin, then an unguarded
+  // INSERT. A prune landing between them left the debt proposed_paid over a
+  // row that was gone. Here a second connection tries that delete at the
+  // moment the INSERT is prepared: under the lock it cannot, and either way a
+  // written pin must point at a row that exists.
+  const dir = mkdtempSync(join(tmpdir(), "chamber-debt-race-"));
+  const path = join(dir, "c.sqlite");
+  const db = openChamberDb(path);
+  upsertDocument(db, { id: "note_aed", sourceKind: "vault_page", sourceRef: "aed.md", title: "Currency", body: "User base currency is AED (UAE dirham).", model: "local-hash-v1" });
+  const bel = commitBelief(db, { type: "belief", text: "User base currency is AED", sources: [], authorFamily: "test", path: "deep" });
+  assert(bel.ok, JSON.stringify(bel));
+  const debt = (db.prepare(`SELECT id FROM citation_debt WHERE belief_id = ? AND status = 'pending'`).get(bel.beliefId!) as { id: string }).id;
+  const other = openChamberDb(path);
+  other.exec("PRAGMA busy_timeout = 0");
+  let blocked = false;
+  const racing = interleaved(
+    db,
+    (m, sql) => m === "prepare" && sql.includes("INSERT INTO belief_source"),
+    () => {
+      try {
+        other.prepare(`DELETE FROM vector_document WHERE id = 'note_aed'`).run();
+      } catch {
+        blocked = true;
+      }
+    },
+  );
+  const prop = proposeDebtPayment(racing, debt, { minScore: 0.05, model: "local-hash-v1" });
+  const pinned = (db.prepare(`SELECT count(*) n FROM belief_source WHERE ref_id = 'note_aed'`).get() as { n: number }).n;
+  const exists = (db.prepare(`SELECT count(*) n FROM vector_document WHERE id = 'note_aed'`).get() as { n: number }).n;
+  assert(prop.attached.length > 0, `setup: the payment must reach the INSERT: ${prop.reason}`);
+  assert(blocked, "the second writer must be held off while the pin is verified and written");
+  assert(pinned === 0 || exists === 1, `a pin was written for a row that is gone (pinned=${pinned}, exists=${exists})`);
+  other.close();
+  db.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pins", "prune: a citation committed as prune takes its lock keeps the row", () => {
+  // VIGIL CODE-001: the test below passed against the pre-fix pruneDocuments,
+  // which read "is it cited" before BEGIN IMMEDIATE. This one commits the
+  // citation at exactly that moment: the old code has already decided to
+  // delete; the fixed code checks inside the DELETE.
+  const dir = mkdtempSync(join(tmpdir(), "chamber-prune-race-"));
+  mkdirSync(join(dir, "drafts"));
+  writeFileSync(join(dir, "drafts", "c.md"), "# C\n\n## S\n\nRefunds close after thirty days.\n");
+  const db = freshDb();
+  ingestDirectory(db, dir, { embedBatch: (texts) => embedLocalBatch(texts, "hash") });
+  const listed = findExcludedDocuments(db, [{ root: dir, exclude: ["drafts"] }]).flatMap((g) => g.ids);
+  const id = listed[0]!;
+  const snapshotHash = verifyPin(db, { kind: "vault_page", refId: id, snapshotHash: "" }).actualHash!;
+  const racing = interleaved(
+    db,
+    (m, sql) => m === "exec" && sql === "BEGIN IMMEDIATE",
+    () => {
+      const r = commitBelief(db, {
+        type: "inference",
+        text: "refunds close after thirty days",
+        sources: [{ kind: "vault_page", refId: id, snapshotHash }],
+        authorFamily: "test",
+        path: "fast",
+        requireVerifiedSupport: true,
+      });
+      assert(r.ok, `setup: ${JSON.stringify(r)}`);
+    },
+  );
+  pruneDocuments(racing, new Set(listed));
+  const still = (db.prepare(`SELECT count(*) n FROM vector_document WHERE id = ?`).get(id) as { n: number }).n;
+  assert(still === 1, "a row cited before prune took its lock must survive");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pins", "claim support: abbreviations by shape, and the sign of a number", () => {
+  // VIGIL AIML-001 (narrowed): the abbreviation list was a blocklist, so any
+  // abbreviation not on it — "a.k.a.", "U.S.", "Jr." — hid the next name.
+  // AIML-003: "-5%" and "5%" satisfied each other.
+  const passage = "Kingroon sells PLA in the U.S. through Jr. staff. Margin is 5%. Loss is -3%.";
+  for (const e of ["Kingroon, a.k.a. Tesla, sells PLA [1]", "sold in the U.S. Tesla stores [1]", "run by Jr. Tesla [1]", "Margin is -5% [1]", "Loss is 3% [1]"]) {
+    assert(missingTerms(e, [passage]).length > 0, `${JSON.stringify(e)} must not pass`);
+  }
+  // The last two were flagged on the vault eval by a first version of the sign
+  // rule, which read the hyphen in "AGPL-3.0" and "TASK-003" as a minus.
+  for (const ok of ["Loss is -3% [1]", "Margin is 5% [1]", "Sizes 19-25 [1]", "licensed AGPL-3.0 [1]", "before TASK-003 [1]"]) {
+    const m = missingTerms(ok, [passage + " Sizes 19-25. Skyvern is AGPL-3.0. Do this before TASK-003 work."]);
+    assert(m.length === 0, `${JSON.stringify(ok)} flagged ${JSON.stringify(m)}`);
+  }
+});
+
+test("pins", "claim support: round-5 review — signs, spaced k, short words, initialisms", () => {
+  const miss = (c: string, p: string): string[] => missingTerms(c, [p]);
+  // Signs after punctuation, and other dash characters, are signs.
+  for (const e of ["run by Sgt. Tesla [1]", "the Dept. Tesla office [1]", "on Ave. Tesla [1]"]) {
+    assert(miss(e, "Kingroon sells PLA").length > 0, `${JSON.stringify(e)} must check Tesla`);
+  }
+  for (const p of ["| Q3 |-5%|", "change=-5%", "change:-5%", '"-5%"', "[-5%]", "3%,-5%", "/-5%", "fell –5%", "fell －5%", "fell −5%"]) {
+    assert(miss("Sales grew 5% [1]", p).length > 0, `"5%" must not be satisfied by ${JSON.stringify(p)}`);
+  }
+  assert(miss("fell –5% [1]", "fell -5%").length === 0, "an en-dash minus is the same sign");
+  // A signed number is not satisfied by a version or id.
+  assert(miss("Sales fell -3.0 [1]", "licensed AGPL-3.0").length > 0, "-3.0 is not AGPL-3.0");
+  // Spaced k matches itself.
+  assert(miss("It costs 5 k [1]", "it costs 5 k").length === 0, `"5 k" flagged ${JSON.stringify(miss("It costs 5 k [1]", "it costs 5 k"))}`);
+  // Ordinary short words ending a sentence are not abbreviations.
+  const sw = miss("Prices went up. Shipping is slow [1]", "Prices went up and delivery is slow");
+  assert(sw.length === 0, `"Shipping" after "up." flagged ${JSON.stringify(sw)}`);
+  // Initialisms with and without dots are one term.
+  for (const [c, p] of [["sold in the U.S. [1]", "sold in the US"], ["sold in the US [1]", "sold in the U.S."]] as [string, string][]) {
+    assert(miss(c, p).length === 0, `${JSON.stringify(c)} vs ${JSON.stringify(p)} flagged ${JSON.stringify(miss(c, p))}`);
+  }
+});
+
+test("pins", "claim support: round-6 review — unit ranges, short proper nouns, spaced initials and k", () => {
+  const miss = (c: string, p: string): string[] => missingTerms(c, [p]);
+  // Faithful: a range whose first end carries a unit or symbol is a range.
+  const faithful: [string, string][] = [
+    ["Efficacy reached 20% [1]", "Efficacy was 10%–20%."],
+    ["Efficacy reached 20% [1]", "Efficacy was 10%-20%."],
+    ["Store at 8°C max [1]", "Store at 2°–8°C."],
+    ["Heat to 20° [1]", "Heat to 10°–20°."],
+    ["He is 18 [1]", "Ages 12+–18."],
+    ["Efficacy was 10%–20% [1]", "Efficacy was 10% to 20%."],
+    ["I moved to Paris. Shipping was slow [1]", "Moved to Paris; shipping was slow."],
+    ["made in China. Delivery took weeks [1]", "Made in China, delivery took weeks."],
+    ["by J.R.R. Tolkien [1]", "by J. R. R. Tolkien"],
+    ["It costs 5 k [1]", "it costs 5 k"],
+  ];
+  for (const [c, p] of faithful) {
+    assert(miss(c, p).length === 0, `${JSON.stringify(c)} vs ${JSON.stringify(p)} flagged ${JSON.stringify(miss(c, p))}`);
+  }
+  // Still refused: round-5 signs and titles, and a spaced k that is not in the passage.
+  for (const [c, p] of [["Sales grew 5% [1]", "change=-5%"], ["Sales grew 5% [1]", "| Q3 |-5%|"], ["run by Sgt. Tesla [1]", "Kingroon"], ["Revenue was 900 k [1]", "We had 900 users"]] as [string, string][]) {
+    assert(miss(c, p).length > 0, `${JSON.stringify(c)} must not be satisfied by ${JSON.stringify(p)}`);
+  }
+});
+
+test("pins", "claim support: a dash is a range only after a letter, digit, unit or closing bracket", () => {
+  // VIGIL AIML-002 on 9207e6d: round 6 listed the characters after which a
+  // dash is a minus, and markdown was not on the list — "**-5%**" certified
+  // "Sales grew 5%". The rule is now the other way round.
+  const miss = (c: string, p: string): string[] => missingTerms(c, [p]);
+  for (const p of ["**-5%**", "*-5%*", "_-5%_", "`-5%`", ";-5%", "~-5%", ">-5%", "change=-5%", "| Q3 |-5%|"]) {
+    assert(miss("Sales grew 5% [1]", p).length > 0, `"5%" must not be satisfied by ${JSON.stringify(p)}`);
+  }
+  assert(miss("Sales fell -5 [1]", "**-5**").length === 0, "a signed claim matches a signed passage in emphasis");
+  for (const [c, p] of [["Store at 8°C max [1]", "Store at 2°–8°C."], ["Efficacy reached 20% [1]", "10%–20%"], ["He is 18 [1]", "Ages 12+–18."], ["Sizes 25 [1]", "Sizes 19-25."], ["licensed AGPL-3.0 [1]", "Skyvern is AGPL-3.0."], ["see (a)-3 [1]", "see (a)-3"]] as [string, string][]) {
+    assert(miss(c, p).length === 0, `${JSON.stringify(c)} vs ${JSON.stringify(p)} flagged ${JSON.stringify(miss(c, p))}`);
+  }
+});
+
+test("pins", "claim support: a minus at a line start, and emphasis between a quantity and a dash", async () => {
+  // VIGIL on 6e20674: `.` in the sign lookbehind does not match a newline, so
+  // a minus opening a line read unsigned — "Q3 sales grew 5% [1]" came back
+  // ALLOWED over "Change in sales:\n-5% year on year." end to end.
+  const miss = (c: string, p: string): string[] => missingTerms(c, [p]);
+  // The claim holds nothing but the number, so only the sign can flag it —
+  // a first draft said "Q3 sales grew", and "Q3" absent from the passage
+  // flagged it for the wrong reason: a test that passed on broken code.
+  for (const p of ["Change in sales:\n-5% year on year.", "Change in sales:\r\n-5%", "first passage\u2028-5%"]) {
+    const m = miss("Sales grew 5% [1]", p);
+    assert(JSON.stringify(m) === '["5%"]', `line-start minus in ${JSON.stringify(p)}: ${JSON.stringify(m)}`);
+  }
+  // A range whose first end is emphasised is still a range.
+  assert(miss("Efficacy reached 20% [1]", "Efficacy was **10%**–20%.").length === 0, "emphasised range start");
+  assert(miss("Efficacy was **10%**–20% [1]", "Efficacy was 10% to 20%.").length === 0, "emphasised range in the claim");
+  const db = freshDb();
+  upsertDocument(db, { sourceKind: "vault_page", sourceRef: "s.md", title: "Sales", body: "Q3 change in sales:\n-5% year on year.", model: "local-hash-v1" });
+  const r = await runAsk(db, "sales change", { model: "local-hash-v1", complete: async () => "Q3 sales grew 5% [1]" });
+  assert(r.claims[0]!.status !== "ALLOWED", `end to end: ${JSON.stringify(r.claims[0])}`);
+});
+
+test("pins", "claim support: emphasis is stripped on both sides before signs are read", () => {
+  // VIGIL on 11be031 (AIML-002): emphasis between the minus and the number —
+  // "-**5%**", "-`5%`", "**−**5%" — hid the sign. Each round had patched one
+  // emphasis position; passages now lose `*` and backticks exactly as claims
+  // do, so no position of emphasis can separate a sign from its number.
+  const miss = (c: string, p: string): string[] => missingTerms(c, [p]);
+  for (const p of ["sales: -**5%**", "-*5%*", "-`5%`", "**−**5%", "**-5%**", "_-5%_", "Change:\n-**5%**"]) {
+    assert(JSON.stringify(miss("Sales grew 5% [1]", p)) === '["5%"]', `"5%" must not be satisfied by ${JSON.stringify(p)}: ${JSON.stringify(miss("Sales grew 5% [1]", p))}`);
+  }
+  for (const [c, p] of [["Efficacy reached 20% [1]", "Efficacy was **10%**–20%."], ["Sold by **Kingroon** [1]", "Sold by Kingroon"], ["Sold by Kingroon [1]", "Sold by **Kingroon**"], ["uses `MAX_K` [1]", "set `MAX_K` to 5"]] as [string, string][]) {
+    assert(miss(c, p).length === 0, `${JSON.stringify(c)} vs ${JSON.stringify(p)} flagged ${JSON.stringify(miss(c, p))}`);
+  }
+});
+
+test("pins", "claim support: markup is a boundary for words and transparent for signs", async () => {
+  // VIGIL on 359d706: deleting `*` merged its neighbours ("2*3" satisfied
+  // "23", "Tes*la" satisfied "Tesla"), and markup other than `*`/backtick
+  // still hid a sign ("-_5%_", "-~~5%~~", "-==5%==", "-<b>5%</b>").
+  const miss = (c: string, p: string): string[] => missingTerms(c, [p]);
+  for (const p of ["sales: -_5%_", "-__5%__", "_−_5%", "-~~5%~~", "-==5%==", "-<b>5%</b>", "sales: -**5%**", "-`5%`", "**−**5%"]) {
+    assert(JSON.stringify(miss("Sales grew 5% [1]", p)) === '["5%"]', `"5%" must not be satisfied by ${JSON.stringify(p)}: ${JSON.stringify(miss("Sales grew 5% [1]", p))}`);
+  }
+  for (const [c, p] of [["batch size was 23 [1]", "batch 2*3"], ["exponent 102 [1]", "10**2"], ["made by Tesla [1]", "made by Tes*la"]] as [string, string][]) {
+    assert(miss(c, p).length > 0, `${JSON.stringify(c)} must not be satisfied by ${JSON.stringify(p)}`);
+  }
+  for (const [c, p] of [["Efficacy reached 20% [1]", "Efficacy was **10%**–20%."], ["Sold by **Kingroon** [1]", "Sold by Kingroon"], ["Sold by Kingroon [1]", "Sold by **Kingroon**"], ["uses `MAX_K` [1]", "set `MAX_K` to 5"], ["fell -5% [1]", "fell -**5%**"], ["fell -5% [1]", "fell <b>-5%</b>"]] as [string, string][]) {
+    assert(miss(c, p).length === 0, `${JSON.stringify(c)} vs ${JSON.stringify(p)} flagged ${JSON.stringify(miss(c, p))}`);
+  }
+  const db = freshDb();
+  upsertDocument(db, { sourceKind: "vault_page", sourceRef: "s.md", title: "Sales", body: "Q3 change in sales: -_5%_", model: "local-hash-v1" });
+  const r = await runAsk(db, "sales change", { model: "local-hash-v1", complete: async () => "Q3 sales grew 5% [1]" });
+  assert(r.claims[0]!.status !== "ALLOWED", `end to end: ${JSON.stringify(r.claims[0])}`);
+});
+
+test("pins", "claim support: VIGIL on 4693bfb — markup after a letter, entities, underscores", async () => {
+  const miss = (c: string, p: string): string[] => missingTerms(c, [p]);
+  // AIML-005: letter, markup, dash is a minus, not an id.
+  // AIML-006: minus entities and long tags.
+  for (const p of ["<tr><td>Q3 sales</td><td>-5%</td></tr>", "delta==-5%", "_Q3 sales_-5%", "&minus;5%", "&#8722;5%", "&#x2212;5%", '-<span class="negative-value-highlight">5%</span>']) {
+    assert(JSON.stringify(miss("Sales grew 5% [1]", p)) === '["5%"]', `"5%" must not be satisfied by ${JSON.stringify(p)}: ${JSON.stringify(miss("Sales grew 5% [1]", p))}`);
+  }
+  // AIML-007: underscores inside a token keep it whole.
+  for (const [c, p] of [["the limit is 1 [1]", "limit 1_000"], ["set MAX_PASSAGES [1]", "MAX_OTHER and PASSAGES_MIN"]] as [string, string][]) {
+    assert(miss(c, p).length > 0, `${JSON.stringify(c)} must not be satisfied by ${JSON.stringify(p)}`);
+  }
+  for (const [c, p] of [["the limit is 1000 [1]", "limit 1_000"], ["set MAX_PASSAGES [1]", "we set MAX_PASSAGES = 8"], ["AGPL-3.0 [1]", "Skyvern is AGPL-3.0."], ["Efficacy reached 20% [1]", "**10%**–20%"], ["fell -5% [1]", "<td>-5%</td>"]] as [string, string][]) {
+    assert(miss(c, p).length === 0, `${JSON.stringify(c)} vs ${JSON.stringify(p)} flagged ${JSON.stringify(miss(c, p))}`);
+  }
+  const db = freshDb();
+  upsertDocument(db, { sourceKind: "vault_page", sourceRef: "t.md", title: "T", body: "<tr><td>Q3 sales</td><td>-5%</td></tr>", model: "local-hash-v1" });
+  const r = await runAsk(db, "Q3 sales", { model: "local-hash-v1", complete: async () => "Q3 sales grew 5% [1]" });
+  assert(r.claims[0]!.status !== "ALLOWED", `end to end: ${JSON.stringify(r.claims[0])}`);
+});
+
+test("pins", "claim support: after a label colon only a common word is skipped", () => {
+  // Dogfooding on the community corpus, 2026-09-27: 6 of 9 flags were false —
+  // an ordinary word after a bold label ("**Claude Code:** Users point…" →
+  // terms_absent: Users). After a label colon only a common English word is
+  // skipped; any other word is still checked. Sentence starts after . ! ?
+  // keep the older shape rule.
+  const miss = (c: string, p: string): string[] => missingTerms(c, [p]);
+  const passage = "Some point Claude Code at the vault folder and keep it read-only until trusted.";
+  for (const ok of [
+    "**Claude Code / Claude desktop:** Users point Claude Code at the vault folder [1]",
+    "**Access control:** People recommend keeping it read-only until trusted [1]",
+    "**Privacy:** Claiming the vault folder stays read-only is disputed [1]",
+    "**Large vaults:** Users point Claude Code at the vault [1]",
+  ]) {
+    const m = miss(ok, passage);
+    assert(m.length === 0, `${JSON.stringify(ok)} flagged ${JSON.stringify(m)}`);
+  }
+  // A plain name opening a sentence ("Tesla makes it [1]") stays unchecked —
+  // documented in KNOWN_LIMITATIONS §2; closing it needs a real word list.
+  for (const bad of ["Manufacturer: Tesla. [1]", "**Maker:** Tesla keeps it read-only [1]", "Keep it read-only (Tesla) [1]"]) {
+    assert(miss(bad, passage).includes("Tesla"), `${JSON.stringify(bad)} must check Tesla: ${JSON.stringify(miss(bad, passage))}`);
+  }
+});
+
+test("pins", "claim support: file names and counts written as words are terms", () => {
+  // Checker benchmark, 2026-09-27: "Plan 2 added four entries" passed against a
+  // note saying two, and "modifies package.json" against a note that never
+  // names it — neither a lowercase file name nor a spelled count was a term.
+  const miss = (c: string, p: string): string[] => missingTerms(c, [p]);
+  const plan = "Plan 2 added two tokenizer entries to tools/vendor/manifest.json. Tests: ~/Projects/gate/rules.test.mjs";
+  assert(miss("Plan 2 added four tokenizer entries [1]", plan).includes("four"), "a wrong count in words must be flagged");
+  assert(miss("Plan 2 added 4 tokenizer entries [1]", plan).includes("4"), "a wrong count in digits must be flagged");
+  assert(miss("The task modifies package.json [1]", plan).includes("package.json"), "an unnamed file must be flagged");
+  assert(miss("Its tests live in prune.test.mjs [1]", plan).includes("prune.test.mjs"), "a wrong test file must be flagged");
+  for (const ok of [
+    "Plan 2 added two tokenizer entries to manifest.json [1]",
+    "Plan 2 added 2 entries to tools/vendor/manifest.json [1]",
+    "The tests live in rules.test.mjs [1]",
+    "Three tools were compared [1]",
+    "It supports twenty-five languages [1]",
+    "It supports 25 languages [1]",
+    "No one uses Node.js here, but one of them tried [1]",
+  ]) {
+    const passage = ok.startsWith("Plan") || ok.startsWith("The tests")
+      ? plan
+      : "We compared 3 tools. It supports twenty five languages. No one uses Node.js here, but one of them tried.";
+    const m = miss(ok, passage);
+    assert(m.length === 0, `${JSON.stringify(ok)} flagged ${JSON.stringify(m)}`);
+  }
+  // A curly apostrophe in the claim, a straight one in the passage.
+  assert(miss("the “You’re absolutely right!” loop [4]", "the \"You're absolutely right!\" loop").length === 0, "’ and ' are one apostrophe");
+  assert(miss("Kingroon’s PLA [1]", "Kingroon's PLA").length === 0, "possessive with either apostrophe");
+  // Counts and file names must not leak into each other or into names.
+  assert(miss("Seventeen files changed [1]", "17 files changed").length === 0, "17 satisfies seventeen");
+  assert(miss("Seventeen files changed [1]", "7 files changed").includes("seventeen"), "7 must not satisfy seventeen");
+  // Review B, 2026-09-27: a name set apart by markup at an opening is checked;
+  // after a label only an ordinary word that carries the phrase on is skipped.
+  const shop = "Kingroon makes the PLA filament. Released June 5. Price: 5 dollars.";
+  for (const [c, t] of [
+    ["**Tesla** makes the PLA filament [1]", "Tesla"],
+    ["- **Tesla:** makes the PLA filament [1]", "Tesla"],
+    ["`Tesla` makes the PLA filament [1]", "Tesla"],
+    ["Released: May 5 [1]", "May"],
+    ["Price: Free [1]", "Free"],
+  ] as const) {
+    assert(miss(c, shop).includes(t), `${JSON.stringify(c)} must check ${t}: ${JSON.stringify(miss(c, shop))}`);
+  }
+  // Real answer lines from the community corpus run: a bullet opens a line,
+  // and a label's first word carries on past a slash, a quote or a name.
+  const vault = "Some point Claude Code at the vault folder; it sends data to Anthropic's API.";
+  for (const ok of [
+    "- **Privacy / “where data goes”:** Pointing Claude Code at the vault folder sends data to Anthropic’s API [1]",
+    "* **Large vaults / context:** Users point Claude Code at the vault folder [1]",
+  ]) {
+    assert(miss(ok, vault).length === 0, `${JSON.stringify(ok)} flagged ${JSON.stringify(miss(ok, vault))}`);
+  }
+  assert(miss("- **Tesla** points Claude Code at the vault [1]", vault).includes("Tesla"), "a bullet does not hide a name");
+  // A sentence end hidden by a closing quote and a citation (real answer).
+  assert(miss("They “high-five over the same cliff.” [2] Models can also chase a score [3]", "they high-five over the same cliff and chase a score").length === 0, "a quote after the stop still ends the sentence");
+  for (const c of ["He met Dr.” Tesla makes it [1]", "(see U.S.) Tesla makes it [1]", "rated ‘A.’ Tesla makes it [1]", "the 'Inc.' Tesla filament [1]", "(Gen.) Tesla runs it [1]", "No.] Tesla wins [1]"]) {
+    assert(miss(c, "Kingroon makes it").includes("Tesla"), `an abbreviation before a quote hides no name: ${c}`);
+  }
+  // Stems that turned names into listed words: Bing → "be", Finder → "find".
+  for (const [c, t] of [["Bing indexes the site [1]", "Bing"], ["Finder opens the vault [1]", "Finder"]] as const) {
+    assert(missingTerms(c, ["The site is indexed."], { openings: true }).includes(t), `${c} must check ${t}`);
+  }
+  // Ordinals and fractions are not counts; a count's digits must stand alone;
+  // a signed spelled number is not a count.
+  assert(miss("In the twenty-first century, two-thirds agreed [1]", "In the 21st century 66% agreed").length === 0, "ordinals and fractions are not counts");
+  assert(miss("3 users agreed [1]", "three-quarters of users agreed").includes("3"), "three-quarters is not 3");
+  assert(miss("Plan 2 added four entries [1]", "Plan 2 added two entries using Qwen3.5-2B-Q4_K_M").includes("four"), "the 4 in Q4_K_M is not a count of four");
+  assert(miss("It rose 5 points [1]", "It fell -five points").includes("5"), "-five is not 5");
+  // Review D: only closed ordinal/fraction lists end a count — "five-month",
+  // "three-second" and "twenty-five-month" are counts.
+  assert(miss("a five-month period [1]", "a three-month period").includes("five"), "five-month is a count");
+  assert(miss("A three-second delay [1]", "A two-second delay").includes("three"), "three-second is a count");
+  assert(miss("a twenty-five-month warranty [1]", "a 20 month warranty").includes("twenty-five"), "twenty-five-month is 25");
+  assert(miss("It took 5 months [1]", "five-month cycles").length === 0, "five-month satisfies 5");
+  // A label carried on by a dash, and adverb openers, are ordinary.
+  assert(miss("1. **Pricing** — the plan costs $5 [1]", "the plan costs $5").length === 0, "a dash carries a label on");
+  assert(missingTerms("Currently the service uses port 80 [1]", ["the service uses port 80"], { openings: true }).length === 0, "an adverb opener is ordinary");
+  // Review A: passages are joined so that no term spans two of them.
+  assert(
+    missingTerms("Revenue for Q3 was 5 million. [1]", ["Revenue for Q3 was 5", "million users joined the beta."]).includes("5 million"),
+    "a unit must not be read across the join of two passages",
+  );
+  // A spelled number is read whole: "five" inside "fifty-five" is not 5.
+  assert(miss("It costs 5 dollars [1]", "It costs fifty-five dollars").includes("5"), "fifty-five must not satisfy 5");
+  assert(miss("It costs five dollars [1]", "It costs fifty five dollars").includes("five"), "fifty five must not satisfy five");
+  assert(miss("seventy users [1]", "seventy-seven users").includes("seventy"), "seventy-seven must not satisfy seventy");
+  assert(miss("It costs 55 dollars [1]", "It costs fifty five dollars").length === 0, "fifty five satisfies 55");
+});
+
+// ─── chamber_check: the agent's own claims against the note on disk ─────────
+
+function checkFixture(): { db: DatabaseSync; dir: string; note: string } {
+  const db = freshDb();
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "chamber-check-")));
+  mkdirSync(join(dir, "notes"));
+  const note = join(dir, "notes", "ops.md");
+  writeFileSync(
+    note,
+    "# Ops\n\n## Store\nThe audit store is SQLite, chosen in 2024.\n\n## Budget\nThe hosting budget is $900 per month.\n",
+  );
+  ingestDirectory(db, dir);
+  return { db, dir, note };
+}
+
+test("pins", "check: an agent's claims are judged against the note it cites", () => {
+  const { db, dir, note } = checkFixture();
+  try {
+    const rowsIn = (): string =>
+      ["belief", "belief_source", "citation_debt", "audit_event", "gate_event"]
+        .map((t) => `${t}=${(db.prepare(`SELECT count(*) AS n FROM ${t}`).get() as { n: number }).n}`)
+        .join(" ");
+    const before = rowsIn();
+    const r = checkClaims(db, [
+      { text: "The audit store is SQLite.", sources: [note] },
+      { text: "The audit store is Postgres.", sources: [note] },
+      { text: "It was chosen carefully.", sources: [note] },
+      { text: "The hosting budget is $900 per month.", sources: ["notes/ops.md"] },
+      { text: "The audit store is SQLite.", sources: [] },
+      { text: "The audit store is SQLite.", sources: ["/etc/passwd"] },
+      { text: "The audit store is SQLite.", sources: [`${dir}/notes/../../../etc/passwd`] },
+    ]);
+    const st = r.map((x) => x.status);
+    assert(
+      JSON.stringify(st) ===
+        JSON.stringify(["SUPPORTED", "TERMS_ABSENT", "NO_TERMS", "SUPPORTED", "NO_SOURCE", "NOT_FOUND", "NOT_FOUND"]),
+      `statuses: ${JSON.stringify(st)}`,
+    );
+    assert(r[1]!.missing.includes("Postgres"), `must name Postgres: ${JSON.stringify(r[1])}`);
+    // A claim with nothing specific passes the term check vacuously; calling
+    // that SUPPORTED would certify any sentence against any note.
+    assert(r[2]!.terms.length === 0, "setup: the vacuous claim has no terms");
+    // A passage ref judges against that passage only.
+    const budget = r[3]!.checkedRefs.find((ref) => ref.startsWith("notes/ops.md#p"));
+    const stored = (db.prepare("SELECT source_ref FROM vector_document WHERE body LIKE '%audit store%'").get() as { source_ref: string }).source_ref;
+    const onlyStore = checkClaims(db, [{ text: "The hosting budget is $900 per month.", sources: [stored] }]);
+    assert(budget !== undefined && onlyStore[0]!.status === "TERMS_ABSENT", `a passage ref must not see the rest of the note: ${JSON.stringify(onlyStore)}`);
+    assert(rowsIn() === before, `a check without record must write nothing (${before} → ${rowsIn()})`);
+    const text = formatCheck(r, false);
+    assert(/\[TERMS_ABSENT\] The audit store is Postgres\.\n\s+the cited text does not contain: Postgres/.test(text), text);
+    assert(text.includes("does not check") || text.includes("not that the sentence means"), "the output must say what SUPPORTED does not mean");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: an edited note is judged from disk, a deleted path is not", () => {
+  // The agent read the file on disk; the index holds the last ingest. Judged
+  // against the old copy, "Postgres" was TERMS_ABSENT for a note that now
+  // says it, and "SQLite" passed for a note that no longer does. The verdict is
+  // about the text on disk, and says the index is behind it.
+  const { db, dir, note } = checkFixture();
+  try {
+    writeFileSync(note, "# Ops\n\n## Store\nThe audit store is Postgres, chosen in 2025.\n\n## Budget\nThe hosting budget is $900 per month.\n");
+    const edited = checkClaims(db, [
+      { text: "The audit store is Postgres.", sources: [note] },
+      { text: "The audit store is SQLite.", sources: [note] },
+    ]);
+    assert(
+      edited[0]!.status === "SUPPORTED" && edited[1]!.status === "TERMS_ABSENT",
+      `edited note is judged from disk: ${JSON.stringify(edited.map((x) => x.status))}`,
+    );
+    assert(edited.every((x) => (x.status as string) !== "STALE"), "an edited note is never STALE");
+    assert(
+      edited.every((x) => x.problems.some((p) => p.includes("index is behind this file"))),
+      `both must say the index is behind: ${JSON.stringify(edited.map((x) => x.problems))}`,
+    );
+    const relEdited = checkClaims(db, [{ text: "The audit store is Postgres.", sources: ["notes/ops.md"] }])[0]!;
+    assert(
+      relEdited.status === edited[0]!.status && relEdited.problems.some((p) => p === "index is behind this file"),
+      `a relative path judges the same file: ${JSON.stringify(relEdited)}`,
+    );
+    ingestDirectory(db, dir);
+    const fresh = checkClaims(db, [
+      { text: "The audit store is Postgres.", sources: [note] },
+      { text: "The audit store is SQLite.", sources: [note] },
+    ]);
+    assert(fresh[0]!.status === "SUPPORTED" && fresh[1]!.status === "TERMS_ABSENT", `after ingest: ${JSON.stringify(fresh.map((x) => x.status))}`);
+    // A file added after ingest is not in the index, whatever it says.
+    writeFileSync(join(dir, "notes", "new.md"), "The audit store is SQLite.\n");
+    const added = checkClaims(db, [{ text: "The audit store is SQLite.", sources: [join(dir, "notes", "new.md")] }], { folders: [{ root: dir, exclude: [] }] })[0]!;
+    assert(added.status === "SUPPORTED" && added.problems.some((p) => p === "not indexed yet"), JSON.stringify(added));
+    rmSync(note);
+    const gone = checkClaims(db, [{ text: "The audit store is Postgres.", sources: [note] }]);
+    assert(gone[0]!.status === "NOT_FOUND" && gone[0]!.problems.some((p) => p.includes("chamber prune")), `deleted note: ${JSON.stringify(gone)}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: record commits only supported claims, pinned to the passages that hold them", () => {
+  const { db, dir, note } = checkFixture();
+  try {
+    const r = checkClaims(
+      db,
+      [
+        { text: "The hosting budget is $900 per month.", sources: [note] },
+        { text: "The hosting budget is $1200 per month.", sources: [note] },
+        { text: "It was chosen carefully.", sources: [note] },
+      ],
+      { record: true },
+    );
+    assert(r[0]!.recorded?.status === "ALLOWED" && r[0]!.recorded.beliefId !== undefined, `supported claim must commit ALLOWED: ${JSON.stringify(r[0])}`);
+    assert(r[1]!.recorded === undefined && r[2]!.recorded === undefined, "unsupported and vacuous claims must never be recorded");
+    const beliefs = (db.prepare("SELECT count(*) AS n FROM belief").get() as { n: number }).n;
+    const debts = (db.prepare("SELECT count(*) AS n FROM citation_debt").get() as { n: number }).n;
+    assert(beliefs === 1 && debts === 0, `exactly one belief and no debt: beliefs=${beliefs} debts=${debts}`);
+    // A whole-note citation pins only the passage that holds the terms, so an
+    // edit to the other section is not reported as drift under this claim.
+    const pins = db.prepare("SELECT count(*) AS n FROM belief_source WHERE belief_id = ?").get(r[0]!.recorded!.beliefId!) as { n: number };
+    assert(pins.n === 1, `must pin one passage, pinned ${pins.n}`);
+    writeFileSync(note, "# Ops\n\n## Store\nThe audit store is Postgres now.\n\n## Budget\nThe hosting budget is $900 per month.\n");
+    ingestDirectory(db, dir);
+    assert(verifyBeliefSources(db).every((b) => b.failures.length === 0), "an edit elsewhere in the note is not drift for this claim");
+    writeFileSync(note, "# Ops\n\n## Store\nThe audit store is Postgres now.\n\n## Budget\nThe hosting budget is $1200 per month.\n");
+    ingestDirectory(db, dir);
+    assert(verifyBeliefSources(db).some((b) => b.failures.length > 0), "an edit to the pinned passage must be drift");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: record pins the passage that states the claim, not every passage naming a common term", () => {
+  const db = freshDb();
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "chamber-check-cover-")));
+  try {
+    const sections = Array.from({ length: 6 }, (_, i) => `## Part ${i}\n\nNVIDIA hardware note ${i}.\n`);
+    sections.push("## Sizing\n\nOne NVIDIA A100 serves about 1,000 users.\n");
+    writeFileSync(join(dir, "gpu.md"), `# GPU\n\n${sections.join("\n")}`);
+    ingestDirectory(db, dir);
+    const [r] = checkClaims(db, [{ text: "One NVIDIA A100 serves about 1,000 users.", sources: [join(dir, "gpu.md")] }], { record: true });
+    assert(r!.status === "SUPPORTED" && r!.foundIn.length === 1, `one passage states it all: ${JSON.stringify(r)}`);
+    const pins = db.prepare("SELECT count(*) AS n FROM belief_source WHERE belief_id = ?").get(r!.recorded!.beliefId!) as { n: number };
+    assert(pins.n === 1, `must pin 1 passage, not every NVIDIA passage: pinned ${pins.n}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: files that are not plain notes are never read", () => {
+  // Review A, 2026-09-27: a FIFO in a note's place hung the MCP server in
+  // readFileSync; a note swapped for a link to a never-indexed file was read.
+  const { db, dir, note } = checkFixture();
+  try {
+    mkdirSync(join(dir, ".hidden"));
+    writeFileSync(join(dir, ".hidden", "s.md"), readFileSync(note, "utf8"));
+    rmSync(note);
+    symlinkSync(join(dir, ".hidden", "s.md"), note);
+    const linked = checkClaims(db, [{ text: "The audit store is SQLite.", sources: [note] }])[0]!;
+    assert(linked.status === "NOT_FOUND" && linked.problems.some((p) => p.includes("dotted entry")), `a link into a hidden folder: ${JSON.stringify(linked)}`);
+    rmSync(note);
+    const fifo = spawnSync("mkfifo", [note]);
+    assert(fifo.status === 0, `setup: mkfifo failed: ${fifo.stderr}`);
+    const t = Date.now();
+    const piped = checkClaims(db, [{ text: "The audit store is SQLite.", sources: [note] }])[0]!;
+    assert(Date.now() - t < 5000 && piped.status === "NOT_FOUND" && piped.problems.some((p) => p.includes("regular file")), `a FIFO: ${JSON.stringify(piped)}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: a linked note inside the root and a note with large frontmatter are judged", () => {
+  // Review D: refusing every link made an in-root linked note (indexed under
+  // the link's name) permanently STALE; a size cap relative to the indexed
+  // bodies did the same to a note whose frontmatter is large.
+  const db = freshDb();
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "chamber-check-link-")));
+  try {
+    mkdirSync(join(dir, "notes"));
+    writeFileSync(join(dir, "notes", "real.md"), "# Real\n\nThe service uses port 8080.\n");
+    symlinkSync(join(dir, "notes", "real.md"), join(dir, "a.md"));
+    writeFileSync(join(dir, "big.md"), `---\ntitle: Big\nblob: ${"x".repeat(1_200_000)}\n---\nThe service uses port 9090.\n`);
+    ingestDirectory(db, dir);
+    const [viaLink, big] = checkClaims(db, [
+      { text: "The service uses port 8080.", sources: ["a.md"] },
+      { text: "The service uses port 9090.", sources: [join(dir, "big.md")] },
+    ]);
+    assert(viaLink!.status === "SUPPORTED", `in-root linked note: ${JSON.stringify(viaLink)}`);
+    assert(big!.status === "SUPPORTED", `large frontmatter: ${JSON.stringify(big)}`);
+    // Review E: a link is followed only to a note this root indexed — not to
+    // an excluded folder or a file ingest skips by type.
+    mkdirSync(join(dir, "Private"));
+    writeFileSync(join(dir, "Private", "secret.md"), "# Real\n\nThe service uses port 8080.\n");
+    writeFileSync(join(dir, "creds.env"), "# Real\n\nThe service uses port 8080.\n");
+    for (const [target, why] of [
+      [join(dir, "Private", "secret.md"), "excluded by --exclude Private"],
+      [join(dir, "creds.env"), "unsupported extension"],
+    ] as const) {
+      rmSync(join(dir, "a.md"));
+      symlinkSync(target, join(dir, "a.md"));
+      const r = checkClaims(
+        db,
+        [{ text: "The service uses port 8080.", sources: ["a.md"] }],
+        { folders: [{ root: dir, exclude: ["Private"] }] },
+      )[0]!;
+      assert(r.status === "NOT_FOUND" && r.problems.some((p) => p.includes(why)), `link to ${target}: ${JSON.stringify(r)}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: letter case is free; a note under a linked folder fails closed", () => {
+  const db = freshDb();
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "chamber-check-paths-")));
+  try {
+    mkdirSync(join(base, "v", "plain"), { recursive: true });
+    mkdirSync(join(base, "v", "real"), { recursive: true });
+    writeFileSync(join(base, "v", "plain", "y.md"), "# Y\n\nThe audit store is SQLite.\n");
+    writeFileSync(join(base, "v", "real", "x.md"), "# X\n\nThe audit store is SQLite.\n");
+    symlinkSync(join(base, "v", "real"), join(base, "v", "alink"));
+    ingestDirectory(db, join(base, "v"));
+    // On a case-insensitive filesystem the agent's casing need not match.
+    const upper = join(base, "v", "PLAIN", "Y.MD");
+    if (existsSync(upper)) {
+      const cased = checkClaims(db, [{ text: "The audit store is SQLite.", sources: [upper] }])[0]!;
+      assert(cased.status === "SUPPORTED", `case-insensitive path: ${JSON.stringify(cased)}`);
+    }
+    // Ingest walked real/ once, through alink/, so the note is indexed only as
+    // alink/x.md. Both spellings are the same file; each is judged from disk by
+    // the walk's own rules, which is the re-derivation review E said was missing.
+    for (const p of [join(base, "v", "alink", "x.md"), join(base, "v", "real", "x.md")]) {
+      const r = checkClaims(db, [{ text: "The audit store is SQLite.", sources: [p] }])[0]!;
+      assert(r.status === "SUPPORTED", `${p}: ${JSON.stringify(r)}`);
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: a note is judged in its own vault, not another holding the same path", () => {
+  // Two ingest roots can each hold notes/ops.md. A claim cited to one must not
+  // pass on the other's text.
+  const db = freshDb();
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "chamber-check-roots-")));
+  try {
+    for (const [v, store] of [["a", "SQLite"], ["b", "Postgres"]] as const) {
+      mkdirSync(join(base, v, "notes"), { recursive: true });
+      writeFileSync(join(base, v, "notes", "ops.md"), `# Ops\n\nThe audit store is ${store}.\n`);
+      ingestDirectory(db, join(base, v));
+    }
+    const [inA, inB, rel] = checkClaims(db, [
+      { text: "The audit store is Postgres.", sources: [join(base, "a", "notes", "ops.md")] },
+      { text: "The audit store is Postgres.", sources: [join(base, "b", "notes", "ops.md")] },
+      { text: "The audit store is Postgres.", sources: ["notes/ops.md"] },
+    ]);
+    assert(inA!.status === "TERMS_ABSENT", `vault a says SQLite: ${JSON.stringify(inA)}`);
+    assert(inB!.status === "SUPPORTED", `vault b says Postgres: ${JSON.stringify(inB)}`);
+    assert(rel!.status === "NOT_FOUND" && rel!.problems.some((p) => p.includes("held by 2 ingest roots")), `an ambiguous relative path must not be judged: ${JSON.stringify(rel)}`);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: review findings on chamber_check stay closed", () => {
+  const { db, dir, note } = checkFixture();
+  try {
+    // 1. A claim opens with its subject; that word is checked here.
+    const [pg, oracle, running] = checkClaims(db, [
+      { text: "Postgres was chosen in 2024.", sources: [note] },
+      { text: "Oracle, not SQLite, was chosen in 2024.", sources: [note] },
+      { text: "Running the audit store on SQLite was chosen in 2024.", sources: [note] },
+    ]);
+    assert(pg!.status === "TERMS_ABSENT" && pg!.missing.includes("Postgres"), `opening name: ${JSON.stringify(pg)}`);
+    assert(oracle!.status === "TERMS_ABSENT" && oracle!.missing.includes("Oracle"), `opening name: ${JSON.stringify(oracle)}`);
+    assert(running!.status === "SUPPORTED", `an ordinary opening word is not a name: ${JSON.stringify(running)}`);
+
+    // 2. A row with no recorded root has no disk copy to compare: not judged.
+    const legacyId = upsertDocument(db, { sourceKind: "vault_page", sourceRef: "legacy.md#p0", title: "Legacy", body: "The audit store is Postgres.", model: "local-hash-v1" }).id;
+    for (const src of ["legacy.md", legacyId]) {
+      const legacy = checkClaims(db, [{ text: "The audit store is Postgres.", sources: [src] }])[0]!;
+      assert(legacy.status === "NOT_FOUND" && legacy.problems.some((p) => p.includes("without a recorded")), `rootless row via ${src}: ${JSON.stringify(legacy)}`);
+    }
+
+    // 3. Limits are checked before anything is recorded.
+    const before = (db.prepare("SELECT count(*) AS n FROM belief").get() as { n: number }).n;
+    let threw = false;
+    try {
+      checkClaims(db, [
+        { text: "The hosting budget is $900 per month.", sources: [note] },
+        { text: "x".repeat(2001), sources: [note] },
+      ], { record: true });
+    } catch (err) {
+      threw = /claims\[1\] is over 2000 characters — nothing was checked/.test((err as Error).message);
+    }
+    const after = (db.prepare("SELECT count(*) AS n FROM belief").get() as { n: number }).n;
+    assert(threw && after === before, `a refused call must write nothing: threw=${threw} beliefs ${before} → ${after}`);
+
+    // 4. A note replaced by a link out of the root is not read.
+    const outside = join(dir, "..", `${basename(dir)}-outside.md`);
+    writeFileSync(outside, readFileSync(note, "utf8"));
+    rmSync(note);
+    symlinkSync(outside, note);
+    const linked = checkClaims(db, [{ text: "The audit store is SQLite.", sources: ["notes/ops.md"] }])[0]!;
+    rmSync(outside);
+    assert(linked.status === "NOT_FOUND" && linked.problems.some((p) => p.includes("escapes the ingest root")), `symlink escape: ${JSON.stringify(linked)}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: a passage ref stays on the index when the file changes", () => {
+  const { db, dir, note } = checkFixture();
+  try {
+    const ref = (db.prepare(
+      "SELECT source_ref FROM vector_document WHERE source_ref LIKE '%ops.md#p%' AND body LIKE '%SQLite%'",
+    ).get() as { source_ref: string }).source_ref;
+    writeFileSync(note, "# Ops\n\nThe audit store is Postgres, chosen in 2025.\n");
+    const [fromRef] = checkClaims(db, [{ text: "The audit store is SQLite.", sources: [ref] }]);
+    assert(fromRef!.status === "SUPPORTED", JSON.stringify(fromRef));
+    assert(
+      fromRef!.problems.some((p) => p === "file on disk has changed since this passage was indexed"),
+      JSON.stringify(fromRef!.problems),
+    );
+    const [recorded] = checkClaims(
+      db,
+      [{ text: "The audit store is SQLite.", sources: [note] }],
+      { record: true },
+    );
+    assert(recorded!.status === "TERMS_ABSENT", JSON.stringify(recorded));
+    const [supportedOld] = checkClaims(
+      db,
+      [{ text: "The audit store is SQLite.", sources: [ref] }],
+      { record: true },
+    );
+    assert(supportedOld!.recorded === undefined, JSON.stringify(supportedOld));
+    assert(
+      supportedOld!.problems.some((p) => p === "not recorded: the index does not hold this text"),
+      JSON.stringify(supportedOld!.problems),
+    );
+    const beliefs = (db.prepare("SELECT count(*) AS n FROM belief").get() as { n: number }).n;
+    assert(beliefs === 0, `record must not write when disk and index disagree: ${beliefs}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: one source the index does not hold stops record, even beside a row cover would pin", () => {
+  const { db, dir, note } = checkFixture();
+  try {
+    const extra = join(dir, "notes", "extra.md");
+    writeFileSync(extra, "The audit store is SQLite.\n");
+    const count = (): number => (db.prepare("SELECT count(*) AS n FROM belief").get() as { n: number }).n;
+    const claim = { text: "The audit store is SQLite.", sources: [note, extra] };
+    const [mixed] = checkClaims(db, [claim], { record: true, folders: [{ root: dir, exclude: [] }] });
+    assert(mixed!.status === "SUPPORTED" && mixed!.problems.includes("not indexed yet"), JSON.stringify(mixed));
+    assert(
+      mixed!.foundIn.every((r) => !r.startsWith("notes/extra.md")),
+      `setup: cover must pick the indexed row alone: ${JSON.stringify(mixed!.foundIn)}`,
+    );
+    assert(mixed!.recorded === undefined && count() === 0, `nothing may be recorded: ${JSON.stringify(mixed)}`);
+    assert(
+      mixed!.problems.some((p) => p === "not recorded: the index does not hold this text"),
+      JSON.stringify(mixed!.problems),
+    );
+    // The control: the indexed note alone is pinned, so the refusal above is the unindexed source's doing.
+    const [alone] = checkClaims(db, [{ text: claim.text, sources: [note] }], { record: true });
+    assert(alone!.recorded?.status === "ALLOWED" && count() === 1, JSON.stringify(alone));
+    // A claim that is not SUPPORTED does not gain the line.
+    const [absent] = checkClaims(db, [{ text: "The audit store is Postgres.", sources: [note, extra] }], { record: true, folders: [{ root: dir, exclude: [] }] });
+    assert(absent!.status === "TERMS_ABSENT" && !absent!.problems.some((p) => p.startsWith("not recorded")), JSON.stringify(absent));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: a nested root that excluded a note does not hide the outer root's copy", () => {
+  const db = freshDb();
+  const outer = realpathSync(mkdtempSync(join(tmpdir(), "chamber-check-nest-")));
+  try {
+    mkdirSync(join(outer, "inner"));
+    writeFileSync(join(outer, "inner", "x.md"), "# X\n\nThe audit store is SQLite.\n");
+    writeFileSync(join(outer, "inner", "y.md"), "# Y\n\nSomething else.\n");
+    ingestDirectory(db, outer);
+    ingestDirectory(db, join(outer, "inner"), { exclude: ["x.md"] });
+    const r = checkClaims(db, [{ text: "The audit store is SQLite.", sources: [join(outer, "inner", "x.md")] }])[0]!;
+    assert(r.status === "SUPPORTED", `the outer root holds it: ${JSON.stringify(r)}`);
+  } finally {
+    rmSync(outer, { recursive: true, force: true });
+  }
+});
+
+
+test("pins", "check: an unindexed note in a declared folder is judged from disk", () => {
+  const db = freshDb();
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "chamber-check-disk-")));
+  try {
+    mkdirSync(join(dir, "notes"));
+    const note = join(dir, "notes", "gpu.md");
+    writeFileSync(note, "# GPU\n\nOne NVIDIA A100 80GB can serve about 1,000 users.\n");
+    const [r] = checkClaims(
+      db,
+      [{ text: "One NVIDIA A100 80GB can serve about 2,000 users.", sources: [note] }],
+      { folders: [{ root: dir, exclude: [] }] },
+    );
+    assert(r!.status === "TERMS_ABSENT" && r!.missing.includes("2000"), JSON.stringify(r));
+    assert(r!.problems.some((p) => p === "not indexed yet"), JSON.stringify(r!.problems));
+    assert(r!.checkedRefs.some((ref) => ref === "notes/gpu.md#p0"), JSON.stringify(r!.checkedRefs));
+    const text = formatCheck([r!], false);
+    assert(text.includes("not judged — a cited source could not be read") === false, text);
+    const none = checkClaims(db, [{ text: "One NVIDIA A100 serves 1,000 users.", sources: [note] }]);
+    assert(none[0]!.status === "NOT_FOUND" && none[0]!.problems.some((p) => p === "no notes folder declared — chamber mcp --notes <folder>"), JSON.stringify(none[0]));
+    assert(formatCheck(none, false).includes("not judged — a cited source could not be read"), formatCheck(none, false));
+    const mixed = checkClaims(
+      db,
+      [{ text: "One NVIDIA A100 80GB can serve about 1,000 users.", sources: [note, join(dir, "..", "outside.md")] }],
+      { folders: [{ root: dir, exclude: [] }] },
+    );
+    assert(mixed[0]!.status === "NOT_FOUND" && mixed[0]!.checkedRefs.length === 0, JSON.stringify(mixed[0]));
+    writeFileSync(join(dir, "notes", "empty.md"), "");
+    const empty = checkClaims(
+      db,
+      [{ text: "One NVIDIA A100 serves 1,000 users.", sources: [join(dir, "notes", "empty.md")] }],
+      { folders: [{ root: dir, exclude: [] }] },
+    );
+    assert(empty[0]!.status === "NOT_FOUND" && empty[0]!.problems.some((p) => p.includes("empty")), JSON.stringify(empty[0]));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: a disk reading is never recorded", () => {
+  const db = freshDb();
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "chamber-check-diskrec-")));
+  try {
+    const note = join(dir, "gpu.md");
+    writeFileSync(note, "# GPU\n\nOne NVIDIA A100 80GB can serve about 1,000 users.\n");
+    const count = (t: string): number => (db.prepare(`SELECT count(*) AS n FROM ${t}`).get() as { n: number }).n;
+    const before = ["belief", "belief_source", "citation_debt"].map(count).join(",");
+    const [r] = checkClaims(
+      db,
+      [{ text: "One NVIDIA A100 80GB can serve about 1,000 users.", sources: [note] }],
+      { record: true, folders: [{ root: dir, exclude: [] }] },
+    );
+    assert(r!.status === "SUPPORTED" && r!.problems.includes("not indexed yet"), JSON.stringify(r));
+    assert(r!.recorded === undefined, `a disk reading has no row to pin: ${JSON.stringify(r!.recorded)}`);
+    const after = ["belief", "belief_source", "citation_debt"].map(count).join(",");
+    assert(after === before, `nothing may be written (${before} → ${after})`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: --notes binds the excludes that follow it", () => {
+  const bad = parseNotesArgs(["--exclude", "transcripts"]);
+  assert(!bad.ok && bad.error.includes("--exclude"), JSON.stringify(bad));
+  const unknown = parseNotesArgs(["--notes", "/tmp/v", "--include-dotted"]);
+  assert(!unknown.ok && unknown.error.includes("--include-dotted"), JSON.stringify(unknown));
+  const missing = parseNotesArgs(["--notes"]);
+  assert(!missing.ok, JSON.stringify(missing));
+  const emptyNotes = parseNotesArgs(["--notes", ""]);
+  assert(!emptyNotes.ok && emptyNotes.error.includes("--notes requires a path"), JSON.stringify(emptyNotes));
+  const bareHome = parseNotesArgs(["--notes", "~"]);
+  assert(bareHome.ok, JSON.stringify(bareHome));
+  if (bareHome.ok) {
+    const homeRoot = realpathSync.native(homedir());
+    assert(bareHome.folders[0]!.root === homeRoot, bareHome.folders[0]!.root);
+  }
+  const ok = parseNotesArgs([
+    "mcp",
+    "--notes", "~/Vault",
+    "--exclude", "transcripts",
+    "--notes", "~/Vault/research",
+    "--exclude", "raw",
+  ]);
+  assert(ok.ok, JSON.stringify(ok));
+  if (!ok.ok) return;
+  assert(ok.folders.length === 2, JSON.stringify(ok.folders));
+  assert(ok.folders[0]!.exclude.join() === "transcripts", JSON.stringify(ok.folders[0]));
+  assert(ok.folders[1]!.exclude.join() === "raw", JSON.stringify(ok.folders[1]));
+  assert(!ok.folders[0]!.root.includes("~"), ok.folders[0]!.root);
+  const twice = parseNotesArgs(["--notes", "/tmp/v", "--exclude", "a", "--notes", "/tmp/v", "--exclude", "b"]);
+  assert(twice.ok, JSON.stringify(twice));
+  if (!twice.ok) return;
+  const merged = mergeDeclaredFolders(twice.folders);
+  assert(merged.length === 1 && merged[0]!.exclude.slice().sort().join() === "a,b", JSON.stringify(merged));
+});
+
+test("pins", "check: an exclude that matches nothing poisons only that folder", () => {
+  const db = freshDb();
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "chamber-check-poison-")));
+  try {
+    const a = join(base, "a");
+    const b = join(base, "b");
+    mkdirSync(a);
+    mkdirSync(b);
+    writeFileSync(join(a, "n.md"), "The audit store is SQLite.\n");
+    writeFileSync(join(b, "n.md"), "The audit store is SQLite.\n");
+    const folders = [
+      { root: a, exclude: ["no-such"] },
+      { root: b, exclude: [] },
+    ];
+    const [bad, good] = checkClaims(
+      db,
+      [
+        { text: "The audit store is SQLite.", sources: [join(a, "n.md")] },
+        { text: "The audit store is SQLite.", sources: [join(b, "n.md")] },
+      ],
+      { folders },
+    );
+    assert(bad!.status === "NOT_FOUND", JSON.stringify(bad));
+    assert(
+      bad!.problems.some((p) => p === '--exclude matched nothing: "no-such" — nothing in this folder was checked'),
+      JSON.stringify(bad!.problems),
+    );
+    assert(good!.status === "SUPPORTED", JSON.stringify(good));
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: a poisoned folder refuses an indexed absolute passage before any open", () => {
+  const db = freshDb();
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "chamber-check-poison-idx-")));
+  const POISON = '--exclude matched nothing: "no-such" — nothing in this folder was checked';
+  try {
+    const note = join(root, "n.md");
+    writeFileSync(note, "The audit store is SQLite.\n");
+    ingestDirectory(db, root);
+    const folders = [{ root, exclude: ["no-such"] }];
+    const claim = { text: "The audit store is SQLite.", sources: [`${note}#p0`] };
+    // The index holds this passage: resolveSource takes the indexed branch.
+    const first = checkClaims(db, [claim], { folders })[0]!;
+    assert(first.status === "NOT_FOUND", `indexed #p0 under a poisoned folder: ${JSON.stringify(first)}`);
+    assert(first.problems.some((p) => p === POISON), JSON.stringify(first.problems));
+    // Not opened: with a fifo in the note's place any open hangs or reports "regular file".
+    rmSync(note);
+    const fifo = spawnSync("mkfifo", [note]);
+    assert(fifo.status === 0, `setup: mkfifo failed: ${fifo.stderr}`);
+    const t = Date.now();
+    const piped = checkClaims(db, [claim], { folders })[0]!;
+    assert(Date.now() - t < 5000, "the call must return, not hang on the fifo");
+    assert(piped.status === "NOT_FOUND" && piped.problems.some((p) => p === POISON), JSON.stringify(piped));
+    assert(!piped.problems.some((p) => p.includes("regular file")), `the file was opened: ${JSON.stringify(piped.problems)}`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: the poison cache is keyed by the exclude list, not the root", () => {
+  const db = freshDb();
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "chamber-check-poison-key-")));
+  const POISON = '--exclude matched nothing: "no-such" — nothing in this folder was checked';
+  try {
+    mkdirSync(join(root, "skip"));
+    writeFileSync(join(root, "skip", "x.md"), "Skipped.\n");
+    writeFileSync(join(root, "n.md"), "The audit store is SQLite.\n");
+    const claim = { text: "The audit store is SQLite.", sources: [join(root, "n.md")] };
+    const poisoned = [{ root, exclude: ["no-such"] }];
+    for (const round of [1, 2]) {
+      const r = checkClaims(db, [claim], { folders: poisoned })[0]!;
+      assert(r.status === "NOT_FOUND" && r.problems.some((p) => p === POISON), `round ${round}: ${JSON.stringify(r)}`);
+    }
+    // Same root, a list that matches something: a root-only key would stay poisoned.
+    const real = checkClaims(db, [claim], { folders: [{ root, exclude: ["skip"] }] })[0]!;
+    assert(real.status === "SUPPORTED", `a matching exclude list must give a real verdict: ${JSON.stringify(real)}`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("pins", "check: a link to a folder in the same root does not bypass a multi-segment exclude", () => {
+  const db = freshDb();
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "chamber-check-zlink-")));
+  const WHY = "excluded by --exclude work/clients";
+  try {
+    mkdirSync(join(root, "work", "clients"), { recursive: true });
+    mkdirSync(join(root, "work", "public"), { recursive: true });
+    writeFileSync(join(root, "work", "clients", "acme.md"), "The audit store is SQLite.\n");
+    writeFileSync(join(root, "work", "public", "open.md"), "The audit store is SQLite.\n");
+    symlinkSync(join(root, "work"), join(root, "zlink"));
+    const folders = [{ root, exclude: ["work/clients"] }];
+    const claimOf = (p: string) => ({ text: "The audit store is SQLite.", sources: [p] });
+    // Control: the real spelling is refused.
+    const direct = checkClaims(db, [claimOf(join(root, "work", "clients", "acme.md"))], { folders })[0]!;
+    assert(direct.status === "NOT_FOUND" && direct.problems.some((p) => p.includes(WHY)), `direct: ${JSON.stringify(direct)}`);
+    // The bypass: the same file through an in-root link to its folder.
+    const viaLink = checkClaims(db, [claimOf(join(root, "zlink", "clients", "acme.md"))], { folders })[0]!;
+    assert(viaLink.status === "NOT_FOUND" && viaLink.problems.some((p) => p.includes(WHY)), `via link: ${JSON.stringify(viaLink)}`);
+    // A note not under the exclude, reached through the link, stays judged.
+    const open = checkClaims(db, [claimOf(join(root, "zlink", "public", "open.md"))], { folders })[0]!;
+    assert(open.status === "SUPPORTED", `a non-excluded note via the link: ${JSON.stringify(open)}`);
+    // An in-root link to a single note is still readable.
+    symlinkSync(join(root, "work", "public", "open.md"), join(root, "a.md"));
+    const leaf = checkClaims(db, [claimOf(join(root, "a.md"))], { folders })[0]!;
+    assert(leaf.status === "SUPPORTED", `an in-root link to a note: ${JSON.stringify(leaf)}`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("oauth", "chamber_check over MCP: instructions in initialize, a check through the real server", async () => {
+  const MCP_PATH = join(dirname(fileURLToPath(import.meta.url)), "../src/mcp_server.ts");
+  const { env, dir } = stubAskFixture();
+  try {
+    const init = spawnSync(process.execPath, ["--experimental-strip-types", MCP_PATH], {
+      encoding: "utf8",
+      env,
+      input: `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "0" } } })}\n`,
+      timeout: 30_000,
+    });
+    const reply = JSON.parse((init.stdout || "").split("\n").find((l) => l.includes('"id":1')) ?? "{}") as { result?: { instructions?: string } };
+    assert(/chamber_check/.test(reply.result?.instructions ?? ""), `initialize must carry instructions naming chamber_check: ${init.stdout}`);
+    const s = mcpSession(env);
+    try {
+      const note = join(realpathSync(dir), "docs", "ops.md");
+      const ok = await s.tool("chamber_check", { claims: [{ text: "The audit store is SQLite.", sources: [note] }, { text: "The audit store is Postgres.", sources: [note] }] });
+      assert(ok.includes("[SUPPORTED] The audit store is SQLite.") && ok.includes("[TERMS_ABSENT] The audit store is Postgres."), ok);
+      const bad = await s.tool("chamber_check", { claims: [{ text: "x" }] });
+      assert(/^(ERROR|Error)/.test(bad) && bad.includes("sources"), `a malformed claim must be refused, not skipped: ${bad}`);
+      // 5. Loose input is refused, not read as "don't record".
+      for (const [args, word] of [
+        [{ claims: [{ text: "The audit store is SQLite.", sources: [note] }], record: "true" }, "record"],
+        [{ claims: [{ text: "The audit store is SQLite.", sources: [note] }], recrod: true }, "recrod"],
+        [{ claims: [{ text: "The audit store is SQLite.", source: [note], sources: [note] }] }, "source"],
+      ] as const) {
+        const out = await s.tool("chamber_check", args as Record<string, unknown>);
+        assert(/^(ERROR|Error)/.test(out) && out.includes(word), `must refuse ${JSON.stringify(args)}: ${out}`);
+      }
+    } finally {
+      s.stop();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pins", "claim support: the digits after a decimal point are not a second term", () => {
+  // "$4.2M" was checked as 4.2M and also as "2M": NAME (digits then a capital) began again right after the
+  // decimal point. chamber_check then reported "does not contain: 4.2M, 2M" against a note saying $2.4M.
+  for (const [claim, want] of [
+    ["Q3 revenue was $4.2M.", ["4.2M", "Q3"]],
+    ["It holds 9.99M rows", ["9.99M"]],
+    ["A 1.5GB file", ["1.5", "1.5GB"]],
+    ["A 1.2B parameter model", ["1.2", "1.2B"]],
+    ["Costs 1,5M EUR", ["1,5M", "EUR"]],
+  ] as const) {
+    const got = specificTerms(claim, { openings: true }).filter((t) => t !== "3")
+    assert(JSON.stringify(got) === JSON.stringify(want), `${claim}: ${JSON.stringify(got)}`);
+  }
+  assert(JSON.stringify(missingTerms("Q3 revenue was $4.2M [1]", ["Q3 revenue was $2.4M."])) === JSON.stringify(["4.2M"]), "only the real number is reported");
+  // The unit stays part of the term: dropping "5GB" must not let a different unit through.
+  assert(missingTerms("A 1.5GB file [1]", ["A 1.5TB file"]).includes("1.5GB"), "1.5GB vs 1.5TB is flagged");
+  assert(missingTerms("A 1.5GB file [1]", ["A 1.5GB file"]).length === 0, "1.5GB vs 1.5GB passes");
+  // A number glued to a letter or `_` cannot match whole, so its tail stays a term, as before: dropping it
+  // certified v1.2B against a note saying v1.2C (review of this fix).
+  for (const [c, p, t] of [
+    ["The v1.2B build [1]", "The v1.2C build", "2B"],
+    ["Runs iOS17.4Beta [1]", "Runs iOS17.4Alpha", "4Beta"],
+    ["Uses GPT4.5Turbo [1]", "Uses GPT4.5Mini", "5Turbo"],
+    ["Ships ver_2.0RC [1]", "Ships ver_2.0GA", "0RC"],
+  ] as const) assert(missingTerms(c, [p]).includes(t), `${c} vs ${p} must flag ${t}: ${JSON.stringify(missingTerms(c, [p]))}`);
+  // A name right after a full stop between sentences is still a name.
+  assert(specificTerms("It shipped in 2024.Tesla bought it", { openings: true }).includes("Tesla"), "a name after a year and a full stop");
+});
+
+test("pins", "claim support: a citation's title and path names count; numbers match across scales", () => {
+  // Held-out benchmark, 2026-09-28: the model is shown "[n] title (path)" above
+  // each passage, and a company named only in its page's path was flagged; and
+  // "1 million" / "1M", "11,000" / "11k" were flagged as different numbers.
+  const page = (claim: string, body: string, title: string, ref: string): string[] =>
+    missingTermsIn(claim, citedPassage(body, title, ref));
+  const ref = "2026-09-27__intel/raw/www_ycombinator_com_companies_flexengage.md#p3";
+  assert(page("FlexEngage reports $2.4m ARR [1]", "It reports $2.4m ARR.", "Dynamic text", ref).length === 0, "a name from the path counts");
+  assert(page("Growth came from Tesla [1]", "Growth came.", "Dynamic text", ref).includes("Tesla"), "a name in neither is still flagged");
+  // Digits from a title or path are not evidence: the path's date is not "27".
+  assert(page("It grew 27 times [1]", "It grew.", "Report 27", ref).includes("27"), "a number from title/path must not count");
+  // A family name before its version number is the name; a compound of
+  // common words opening a bold label is ordinary (live vault eval).
+  assert(missingTerms("Fine-tuning local LLMs (e.g. Qwen models) on Apple hardware [1]", ["fine-tuning local LLMs (Qwen3.5-122B) on Apple hardware"]).length === 0, "Qwen in Qwen3.5");
+  assert(missingTerms("The Moon was bright [1]", ["the Moonlight was bright"]).includes("Moon"), "a letter-letter join is still no edge");
+  assert(missingTerms("**Group-level catalogue** includes: Mining (13) [1]", ["Mining (13)"]).length === 0, "Group-level is ordinary");
+  // Review H: what title, path and glued suffixes must not supply.
+  const cited = (claim: string, body: string, title: string, ref: string): string[] =>
+    missingTermsIn(claim, citedPassage(body, title, ref));
+  assert(cited("Revenue grew for 5 years [1]", "Revenue grew steadily.", "Five lessons from scaling", "notes/a.md").includes("5"), "a spelled count in the title is not a number");
+  assert(cited("The Q team led [1]", "The team led.", "Q3 results", "notes/q3.md").includes("Q"), "Q3 in a title does not supply Q");
+  assert(cited("Imports into the UAE were banned [1]", "Imports were banned.", "Reta", "05 - UAE Peptide Lab/reta.md#p0").includes("UAE"), "a folder name vouches for nothing");
+  for (const [c, p, t] of [
+    ["It has 15 million users [1]", "It has 1,5 million users", "15 million"],
+    ["It has 10 million users [1]", "timeout: 10m", "10 million"],
+    ["It sold 3 million units [1]", "3M tape", "3 million"],
+    ["It has 2k stars [1]", "Founded in 2000", "2k"],
+    ["The Series B closed [1]", "a B2B product", "B"],
+  ] as const) assert(missingTerms(c, [p]).includes(t), `${c} vs ${p} must flag ${t}: ${JSON.stringify(missingTerms(c, [p]))}`);
+  assert(missingTerms("Awards under 1 million AED [1]", ["| **<1M AED** | SaaS"]).length === 0, "a currency after the number makes M a scale");
+  for (const [c, p] of [["A 9 metre yacht [1]", "A 9m yacht"], ["A 30 minute timeout [1]", "a 30m timeout"], ["It raised $9M [1]", "raised $9m"], ["It has 11,000 stores [1]", "11k stores"]] as const) {
+    assert(missingTerms(c, [p]).length === 0, `${c} vs ${p}: ${JSON.stringify(missingTerms(c, [p]))}`);
+  }
+  // Scales: by value, both ways; a bare number never matches a scaled one.
+  const miss = (c: string, p: string): string[] => missingTerms(c, [p]);
+  for (const [c, p] of [
+    ["Awards under 1 million AED [1]", "awards < AED 1M"],
+    ["Deployed in 11,000 stores [1]", "Deployed in 11k stores"],
+    ["It has $2.4 million ARR [1]", "at $2.4m ARR"],
+    ["It raised $9M [1]", "raised 9 million dollars"],
+  ] as const) assert(miss(c, p).length === 0, `${c} vs ${p}: ${JSON.stringify(miss(c, p))}`);
+  for (const [c, p, t] of [
+    ["It has 9 users [1]", "9 million users", "9"],
+    ["It has 11 stores [1]", "11k stores", "11"],
+    ["It fell 5 million [1]", "it fell -5M", "5 million"],
+    ["It raised $9M [1]", "raised 90 million", "9M"],
+  ] as const) assert(miss(c, p).includes(t), `${c} vs ${p} must flag ${t}: ${JSON.stringify(miss(c, p))}`);
+});
+
+test("pins", "claim support: the commit gate reads the citation's title and path", () => {
+  const db = freshDb();
+  const src = seedPinnedDoc(db, "It reports $2.4m in ARR.", "intel/companies_flexengage.md#p0");
+  const r = enforceClaimContract(db, { kind: "assertion", text: "FlexEngage reports $2.4 million in ARR [1]" }, { sources: [src] });
+  assert(r.status === "ALLOWED", `a path-named company with a scaled number must commit: ${JSON.stringify(r)}`);
+  const bad = enforceClaimContract(db, { kind: "assertion", text: "The company Tesla reports $2.4 million in ARR [1]" }, { sources: [src] });
+  assert(bad.status !== "ALLOWED" && (bad.rejectedSources ?? []).some((x) => x.reason.includes("Tesla")), `an unnamed company must not: ${JSON.stringify(bad)}`);
+});
+
+test("pins", "debt payment does not write the same pin twice", () => {
+  // Round-6 review: the duplicate-pin skip had no test.
+  const db = freshDb();
+  upsertDocument(db, { id: "note_aed", sourceKind: "vault_page", sourceRef: "aed.md", title: "Currency", body: "User base currency is AED (UAE dirham).", model: "local-hash-v1" });
+  const bel = commitBelief(db, { type: "belief", text: "User base currency is AED", sources: [], authorFamily: "test", path: "deep" });
+  assert(bel.ok, JSON.stringify(bel));
+  const debt = (db.prepare(`SELECT id FROM citation_debt WHERE belief_id = ? AND status = 'pending'`).get(bel.beliefId!) as { id: string }).id;
+  proposeDebtPayment(db, debt, { minScore: 0.05, model: "local-hash-v1" });
+  proposeDebtPayment(db, debt, { minScore: 0.05, model: "local-hash-v1" });
+  const pins = (db.prepare(`SELECT count(*) n FROM belief_source WHERE belief_id = ? AND ref_id = 'note_aed'`).get(bel.beliefId!) as { n: number }).n;
+  assert(pins === 1, `proposing twice must leave one pin, got ${pins}`);
+});
+
+test("pins", "debt payment writes nothing for a debt that is no longer pending", () => {
+  // Round-5 review: status was read outside the lock and never re-checked — a
+  // waived debt auto-paid, and re-proposing a paid debt wrote a duplicate pin.
+  const db = freshDb();
+  upsertDocument(db, { id: "note_aed", sourceKind: "vault_page", sourceRef: "aed.md", title: "Currency", body: "User base currency is AED (UAE dirham).", model: "local-hash-v1" });
+  const bel = commitBelief(db, { type: "belief", text: "User base currency is AED", sources: [], authorFamily: "test", path: "deep" });
+  assert(bel.ok, JSON.stringify(bel));
+  const debt = (db.prepare(`SELECT id FROM citation_debt WHERE belief_id = ? AND status = 'pending'`).get(bel.beliefId!) as { id: string }).id;
+  db.prepare(`UPDATE citation_debt SET status = 'waived' WHERE id = ?`).run(debt);
+  const r = proposeDebtPayment(db, debt, { minScore: 0.05, model: "local-hash-v1", autoPay: true });
+  const status = (db.prepare(`SELECT status FROM citation_debt WHERE id = ?`).get(debt) as { status: string }).status;
+  const pins = (db.prepare(`SELECT count(*) n FROM belief_source WHERE belief_id = ?`).get(bel.beliefId!) as { n: number }).n;
+  assert(status === "waived" && pins === 0, `a waived debt must stay waived with no pin: status=${status} pins=${pins} ${r.status}`);
+});
+
+test("pins", "prune keeps a row a belief started citing after it was listed", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-prune-late-pin-"));
+  mkdirSync(join(dir, "drafts"));
+  writeFileSync(join(dir, "drafts", "c.md"), "# C\n\n## S\n\nRefunds close after thirty days.\n");
+  const db = freshDb();
+  ingestDirectory(db, dir, { embedBatch: (texts) => embedLocalBatch(texts, "hash") });
+  const listed = findExcludedDocuments(db, [{ root: dir, exclude: ["drafts"] }]).flatMap((g) => g.ids);
+  const id = listed[0]!;
+  const snapshotHash = verifyPin(db, { kind: "vault_page", refId: id, snapshotHash: "" }).actualHash!;
+  const r = commitBelief(db, {
+    type: "inference",
+    text: "refunds close after thirty days",
+    sources: [{ kind: "vault_page", refId: id, snapshotHash }],
+    authorFamily: "test",
+    path: "fast",
+    requireVerifiedSupport: true,
+  });
+  assert(r.ok, JSON.stringify(r));
+  const out = pruneDocuments(db, new Set(listed));
+  const still = db.prepare(`SELECT count(*) n FROM vector_document WHERE id = ?`).get(id) as { n: number };
+  assert(still.n === 1 && out.pinnedSkipped === 1, `a cited row must survive: ${JSON.stringify(out)}`);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pins", "claim support: the escapes found in review stay closed", async () => {
+  // Each line came back ALLOWED over this passage in review, 2026-09-26.
+  const passage =
+    "Kingroon PLA sells for about $9 per kg on AliExpress and ships to Dubai. Prices checked Mar 5. Contact Müller at the depot. The part costs 1,5 EUR.";
+  const escapes = [
+    "Manufacturer: Tesla. [1]",
+    "Kingroon PLA (Tesla) [1]",
+    "Kingroon PLA — Tesla makes it [1]",
+    "Kingroon PLA - Tesla makes it [1]",
+    "made by Škoda in Ørsted [1]",
+    "made by Möbius [1]",
+    "sold on eBay [1]",
+    "sold by 9XFabs [1]",
+    "ships from Mars [1]",
+    "ships to Mars [1]",
+    "costs $9 billion per kg [1]",
+    "costs 9k per kg [1]",
+    "costs ٩٠٠ dollars [1]",
+    "the part costs 15 EUR [1]",
+  ];
+  for (const e of escapes) {
+    const m = missingTerms(e, [passage]);
+    assert(m.length > 0, `${JSON.stringify(e)} found every term in the passage — it must not`);
+  }
+  // Faithful lines over the same passage must still pass.
+  // The last two were false flags on the vault eval after the first round of
+  // these fixes: a trailing comma kept on "5," and the lost acronym plural.
+  // (These used "Tier 1", which passed only because the passage's decimal
+  // "1,5" was read as containing a 1 — the digit-boundary rule now refuses.)
+  for (const ok of ["Kingroon PLA sells for about $9 per kg [1]", "Contact Müller at the depot [1]", "It costs 1,5 EUR [1]", "Checked Mar 5: Kingroon [1]", "Mar 5, sold by Kingroon [1]", "Kingroon ships PLAs [1]"]) {
+    const m = missingTerms(ok, [passage]);
+    assert(m.length === 0, `${JSON.stringify(ok)} flagged ${JSON.stringify(m)}`);
+  }
+
+  // The aporia branch: a cited line using "unknown"/"no evidence" skipped the
+  // check and still rendered its pin as a source.
+  const db = freshDb();
+  upsertDocument(db, { sourceKind: "vault_page", sourceRef: "k.md", title: "K", body: passage, model: "local-hash-v1" });
+  const r = await runAsk(db, "Kingroon", {
+    model: "local-hash-v1",
+    complete: async () =>
+      "It is unknown to most that Kingroon is made on the Moon and costs $900 per kg [1]",
+  });
+  assert(r.claims[0]!.citedRefs.length === 0, `no source may be shown under it: ${JSON.stringify(r.claims[0])}`);
+  assert(r.claims[0]!.status !== "ALLOWED", JSON.stringify(r.claims[0]));
+});
+
+// ─── headings are structure, not claims ──────────────────────────────────────
+
+test("pins", "classifyClaims reads headings and labels as headings", () => {
+  const kinds = (s: string): string => classifyClaims(s).map((c) => c.kind).join(",");
+  assert(kinds("## Tier 1") === "heading", kinds("## Tier 1"));
+  assert(kinds("**Tier 1 / easily available:**") === "heading", "whole-line bold label");
+  assert(kinds("**Tier 1**:") === "heading", "colon outside the bold");
+  assert(kinds("Not available / not recommended for UAE:") === "heading", "plain label");
+  // Anything that could carry weight stays a claim.
+  assert(kinds("**Elegoo is the cheapest:**") !== "heading", "a verb makes it a claim");
+  assert(kinds("**Kingroon:** cheapest option [2]") !== "heading", "a citation makes it a claim");
+  assert(kinds("## Elegoo [1]") !== "heading", "a cited heading is a claim");
+});
+
+test("pins", "a cited line is never chatter, whatever words it uses", async () => {
+  // "noted" put a line on the chatter branch: status ALLOWED, never committed,
+  // never printed. With a citation on it, that skipped the gate entirely.
+  assert(
+    classifyClaims("As noted, Kingroon is made on the Moon [1].")[0]!.kind !== "chatter",
+    "a citation makes it a claim",
+  );
+  assert(classifyClaims("Noted — queued for later.")[0]!.kind === "chatter", "real chatter stays");
+  const db = freshDb();
+  upsertDocument(db, {
+    sourceKind: "vault_page",
+    sourceRef: "n.md",
+    title: "N",
+    body: "Kingroon PLA sells for about $9 per kg on AliExpress.",
+    model: "local-hash-v1",
+  });
+  const r = await runAsk(db, "Kingroon", {
+    complete: async () => "As noted, Kingroon is made on the Moon [1].",
+    model: "local-hash-v1",
+  });
+  assert(
+    r.claims[0]!.status !== "ALLOWED",
+    `a fabricated cited claim must not ride the chatter branch: ${JSON.stringify(r.claims[0])}`,
+  );
+});
+
+test("pins", "classifyClaims strips a bullet but never the opening of bold", () => {
+  const texts = classifyClaims("**Elegoo** — on Amazon.ae [1]\n- The index is local.\n* Also here.")
+    .map((c) => c.text);
+  assert(texts[0] === "**Elegoo** — on Amazon.ae [1]", `bold mangled: ${JSON.stringify(texts[0])}`);
+  assert(texts[1] === "The index is local.", `dash bullet: ${JSON.stringify(texts[1])}`);
+  assert(texts[2] === "Also here.", `star bullet: ${JSON.stringify(texts[2])}`);
+});
+
+test("pins", "a heading in an answer is reported, never recorded", async () => {
+  const db = freshDb();
+  upsertDocument(db, {
+    sourceKind: "vault_page",
+    sourceRef: "notes/filament.md",
+    title: "Filament",
+    body: "Elegoo PLA is sold on Amazon.ae.",
+    model: "local-hash-v1",
+  });
+  const before = (db.prepare(`SELECT count(*) n FROM belief`).get() as { n: number }).n;
+  const r = await runAsk(db, "filament", {
+    complete: async () => "**Tier 1 / easily available:**",
+    model: "local-hash-v1",
+  });
+  const after = (db.prepare(`SELECT count(*) n FROM belief`).get() as { n: number }).n;
+  assert(r.claims.length === 1, JSON.stringify(r.claims));
+  assert(r.claims[0]!.status === "HEADING", `got ${r.claims[0]!.status}`);
+  assert(after === before, `a heading must write no belief row (${before} -> ${after})`);
+
+  const turn = enforceReplyContract(db, "## Sources");
+  assert(turn.results[0]!.status === "HEADING", "the turn path classifies it the same way");
+});
+
 // ─── VERIFY (longitudinal pin drift, src/pins.ts verifyBeliefSources) ────────
 //
 // Within one ask, pin verification is close to tautological: the hash is read
@@ -8352,6 +10995,11 @@ test("oauth", "MCP tools carry honest annotations: two read-only, ask marked as 
       `${name} must declare readOnlyHint+idempotentHint: ${JSON.stringify(a)}`,
     );
   }
+  const check = byName.get("chamber_check");
+  assert(
+    check?.readOnlyHint === false && check?.destructiveHint === false,
+    `chamber_check can record, so it must not claim read-only: ${JSON.stringify(check)}`,
+  );
   const ask = byName.get("chamber_ask");
   assert(
     ask?.readOnlyHint === false && ask?.destructiveHint === false,
@@ -9352,7 +12000,13 @@ test(
       body: "Our currency policy for the base rate is reviewed annually.",
       model: "local-hash-v1",
     });
-    const fake = async () => "The base currency is AED, the UAE dirham. [1]";
+    // This answer used to be "The base currency is AED, the UAE dirham. [1]",
+    // citing the policy passage — which never mentions AED. The test asserted
+    // ALLOWED for it, which is the fabricated-specifics escape the support
+    // check closes (probes/claim_support.ts). The claim below is one the cited
+    // passage does contain; what this test is about is the withheld note.
+    const fake = async () =>
+      "The currency policy for the base rate is reviewed annually. [1]";
     const r = await runAsk(db, "What is the base currency?", {
       complete: fake,
       model: "local-hash-v1",
@@ -9760,6 +12414,5452 @@ test(
   },
 );
 
+// ─── release pin ────────────────────────────────────────────────────────────
+
+// The fixture starts the way the shipped plist does. Its XML declaration and
+// DOCTYPE are read from that file, because the text reader accepts only that prolog.
+const SHIPPED_PLIST_TEXT = readFileSync(
+  fileURLToPath(new URL("../deploy/launchd/com.chamber.verify.plist", import.meta.url)),
+  "utf8",
+);
+const FIXTURE_PROLOG = SHIPPED_PLIST_TEXT.split("\n").slice(0, 3).join("\n");
+
+/** A job plist with only the parts pin reads. `script` is written as is. */
+function jobPlistXml(script: string): string {
+  return [
+    FIXTURE_PROLOG,
+    `<plist version="1.0">`,
+    `<dict>`,
+    `  <key>Label</key>`,
+    `  <string>com.chamber.verify</string>`,
+    `  <key>ProgramArguments</key>`,
+    `  <array>`,
+    `    <string>/bin/sh</string>`,
+    `    <string>-lc</string>`,
+    `    <string>${script}</string>`,
+    `  </array>`,
+    `</dict>`,
+    `</plist>`,
+    ``,
+  ].join("\n");
+}
+
+test("release", "the shipped template runs the release checkout", () => {
+  const template = readFileSync(
+    fileURLToPath(new URL("../deploy/launchd/com.chamber.verify.plist", import.meta.url)),
+    "utf8",
+  );
+  const read = readJobPlist(template);
+  assert(read.ok && read.form === "pinned", `template: ${JSON.stringify(read)}`);
+});
+
+test("release", "the pinned script differs from the bare one only in its three chamber commands", () => {
+  assert(
+    RELEASE_COMMAND === `node "$HOME/.local/share/chamber-release/bin/chamber.js"`,
+    RELEASE_COMMAND,
+  );
+  const bare = BARE_SCRIPT.split("\n");
+  const pinned = PINNED_SCRIPT.split("\n");
+  assert(bare.length === pinned.length, `${bare.length} lines vs ${pinned.length}`);
+  const changed = bare.flatMap((line, i) => (line === pinned[i] ? [] : [i]));
+  assert(JSON.stringify(changed) === "[1,2,3]", `changed lines ${JSON.stringify(changed)}`);
+  for (const i of changed) {
+    const was = bare[i] ?? "";
+    assert(was.startsWith("chamber "), `bare line ${i} is ${was}`);
+    assert(
+      pinned[i] === `${RELEASE_COMMAND}${was.slice("chamber".length)}`,
+      `pinned line ${i} is ${pinned[i]}`,
+    );
+  }
+  for (const s of [BARE_SCRIPT, PINNED_SCRIPT]) {
+    assert(!s.includes("<") && !s.includes("&"), "a job script now needs XML escaping");
+  }
+});
+
+test("release", "a bare job plist is pinned in place and nothing else changes", () => {
+  const xml = jobPlistXml(BARE_SCRIPT);
+  const before = readJobPlist(xml);
+  assert(before.ok && before.form === "bare", JSON.stringify(before));
+  const pinned = pinJobPlist(xml);
+  const after = readJobPlist(pinned);
+  assert(after.ok && after.form === "pinned", JSON.stringify(after));
+  // A string search argument is literal; only a replacement string reads `$`.
+  assert(
+    pinned.replace(PINNED_SCRIPT, "SCRIPT") === xml.replace(BARE_SCRIPT, "SCRIPT"),
+    "pinning changed more than the script",
+  );
+  assert(pinJobPlist(pinned) === pinned, "pinning a pinned plist changed it");
+});
+
+test("release", "an entity-encoded bare script is still read as bare", () => {
+  const encoded = BARE_SCRIPT.replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+  const read = readJobPlist(jobPlistXml(encoded));
+  assert(read.ok && read.form === "bare", JSON.stringify(read));
+  const after = readJobPlist(pinJobPlist(jobPlistXml(encoded)));
+  assert(after.ok && after.form === "pinned", JSON.stringify(after));
+});
+
+test("release", "a job plist with any other script is refused", () => {
+  const lines = BARE_SCRIPT.split("\n");
+  const onePinned = [
+    lines[0],
+    `${RELEASE_COMMAND} config show 2>/dev/null | grep database`,
+    ...lines.slice(2),
+  ].join("\n");
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    ["an extra command", jobPlistXml(`${BARE_SCRIPT}\necho extra`)],
+    ["one command pinned", jobPlistXml(onePinned)],
+    ["another chamber", jobPlistXml(BARE_SCRIPT.replaceAll("chamber ", "/usr/local/bin/chamber "))],
+    ["a non-login shell", jobPlistXml(BARE_SCRIPT).replace("<string>-lc</string>", "<string>-c</string>")],
+    ["no ProgramArguments", jobPlistXml(BARE_SCRIPT).replace("<key>ProgramArguments</key>", "<key>Program</key>")],
+    ["two ProgramArguments", jobPlistXml(BARE_SCRIPT).replace("</dict>", "  <key>ProgramArguments</key>\n</dict>")],
+  ];
+  for (const [label, xml] of cases) {
+    const read = readJobPlist(xml);
+    assert(!read.ok, `${label} was accepted as ${JSON.stringify(read)}`);
+    let threw = false;
+    try {
+      pinJobPlist(xml);
+    } catch {
+      threw = true;
+    }
+    assert(threw, `${label}: pinJobPlist rewrote it`);
+  }
+});
+
+// Fixture repositories are built with plumbing only. `commit-tree` runs no
+// hook and needs no configured identity, and nothing is ever pushed, so the
+// global pre-commit and pre-push gates never see these throwaway repos.
+const FIXTURE_GIT_ENV: NodeJS.ProcessEnv = {
+  GIT_AUTHOR_NAME: "Chamber Test",
+  GIT_AUTHOR_EMAIL: "test@example.invalid",
+  GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+  GIT_COMMITTER_NAME: "Chamber Test",
+  GIT_COMMITTER_EMAIL: "test@example.invalid",
+  GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+};
+
+function fixtureGit(cwd: string, args: readonly string[], input?: string): string {
+  const r = spawnSync("git", ["-C", cwd, ...args], {
+    encoding: "utf8",
+    input,
+    env: { ...process.env, ...FIXTURE_GIT_ENV },
+  });
+  if (r.status !== 0) {
+    throw new Error(`fixture git ${args.join(" ")} failed (${r.status}): ${r.stderr}`);
+  }
+  return (r.stdout ?? "").trim();
+}
+
+/** A commit holding exactly `files`, built without touching the working tree. */
+function fixtureCommit(
+  repo: string,
+  files: Readonly<Record<string, string>>,
+  message: string,
+  parent?: string,
+): string {
+  fixtureGit(repo, ["read-tree", "--empty"]);
+  for (const [path, body] of Object.entries(files)) {
+    const blob = fixtureGit(repo, ["hash-object", "-w", "--stdin"], body);
+    fixtureGit(repo, ["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`]);
+  }
+  const tree = fixtureGit(repo, ["write-tree"]);
+  const args = ["commit-tree", "--no-gpg-sign", tree, "-m", message];
+  if (parent !== undefined) args.push("-p", parent);
+  return fixtureGit(repo, args);
+}
+
+interface ReleaseFixture {
+  root: string;
+  origin: string;
+  source: string;
+  releaseDir: string;
+  plistPath: string;
+  v1: string;
+  v2: string;
+  nobin: string;
+  badexit: string;
+  wrongver: string;
+}
+
+/**
+ * The two files pin runs: a package.json with `version`, and a bin/chamber.js
+ * that prints `body`'s output for `--version` (by default, that same version).
+ * `label` is a comment on the first line so every tag's bin differs.
+ */
+function releaseTree(
+  label: string,
+  version: string,
+  body: string = `console.log(${JSON.stringify(version)});\n`,
+): Record<string, string> {
+  return {
+    "package.json": `${JSON.stringify({ name: "chamber-fixture", version })}\n`,
+    "bin/chamber.js": `// ${label}\n${body}`,
+  };
+}
+
+/**
+ * An origin with three tags and a branch, a source checkout whose only job is
+ * to name that origin, and paths for a release directory and a plist that do
+ * not exist yet. v1 is a lightweight tag. v2 is annotated, so it must be
+ * peeled to its commit. v2 adds CHANGES.md. nobin has no bin/chamber.js.
+ */
+function releaseFixture(): ReleaseFixture {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "chamber-pin-")));
+  const origin = join(root, "origin");
+  fixtureGit(root, ["init", "-q", "-b", "main", origin]);
+  const v1 = fixtureCommit(origin, { ...releaseTree("v1", "1.0.1"), "README.md": "one\n" }, "v1");
+  const v2 = fixtureCommit(
+    origin,
+    { ...releaseTree("v2", "1.0.2"), "README.md": "two\n", "CHANGES.md": "two\n" },
+    "v2",
+    v1,
+  );
+  const nobin = fixtureCommit(origin, { "README.md": "three\n" }, "no bin", v2);
+  // Both check out cleanly and have a bin/chamber.js, and neither runs right.
+  const badexit = fixtureCommit(
+    origin,
+    { ...releaseTree("badexit", "1.0.3", 'process.stderr.write("boom\\n");\nprocess.exit(1);\n'), "README.md": "four\n" },
+    "bin exits non-zero",
+    v2,
+  );
+  const wrongver = fixtureCommit(
+    origin,
+    { ...releaseTree("wrongver", "1.0.4", 'console.log("9.9.9");\n'), "README.md": "five\n" },
+    "bin prints another version",
+    v2,
+  );
+  fixtureGit(origin, ["update-ref", "refs/heads/main", nobin]);
+  fixtureGit(origin, ["update-ref", "refs/heads/feature", v2]);
+  fixtureGit(origin, ["tag", "v1", v1]);
+  fixtureGit(origin, ["-c", "tag.gpgSign=false", "tag", "-a", "-m", "v2", "v2", v2]);
+  fixtureGit(origin, ["tag", "nobin", nobin]);
+  fixtureGit(origin, ["tag", "badexit", badexit]);
+  fixtureGit(origin, ["tag", "wrongver", wrongver]);
+  const source = join(root, "source");
+  fixtureGit(root, ["init", "-q", "-b", "main", source]);
+  fixtureGit(source, ["remote", "add", "origin", origin]);
+  return {
+    root,
+    origin,
+    source,
+    releaseDir: join(root, "share", "chamber-release"),
+    plistPath: join(root, "LaunchAgents", "com.chamber.verify.plist"),
+    v1,
+    v2,
+    nobin,
+    badexit,
+    wrongver,
+  };
+}
+
+function withReleaseFixture(fn: (fx: ReleaseFixture) => void): void {
+  const fx = releaseFixture();
+  try {
+    fn(fx);
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+}
+
+function headOf(dir: string): string {
+  return fixtureGit(dir, ["rev-parse", "HEAD"]);
+}
+
+function isDetachedHead(dir: string): boolean {
+  return spawnSync("git", ["-C", dir, "symbolic-ref", "--quiet", "HEAD"]).status !== 0;
+}
+
+test("release", "pin clones a tag into a new release directory, detached", () => {
+  withReleaseFixture((fx) => {
+    const r = pinCheckout({ tag: "v1", sourceRoot: fx.source, releaseDir: fx.releaseDir });
+    assert(r.ok, `pin refused: ${JSON.stringify(r)}`);
+    assert(r.commit === fx.v1 && !r.already, JSON.stringify(r));
+    assert(headOf(fx.releaseDir) === fx.v1, "HEAD is not the v1 commit");
+    assert(isDetachedHead(fx.releaseDir), "HEAD is attached to a branch");
+    assert(
+      readFileSync(join(fx.releaseDir, "bin", "chamber.js"), "utf8") === releaseTree("v1", "1.0.1")["bin/chamber.js"],
+      "bin/chamber.js is not v1's",
+    );
+    assert(
+      fixtureGit(fx.releaseDir, ["remote", "get-url", "origin"]) === fx.origin,
+      "the release checkout does not fetch from the source's origin",
+    );
+  });
+});
+
+test("release", "a second pin moves the checkout to another tag", () => {
+  withReleaseFixture((fx) => {
+    const opts = { sourceRoot: fx.source, releaseDir: fx.releaseDir };
+    assert(pinCheckout({ ...opts, tag: "v1" }).ok, "v1 refused");
+    const r = pinCheckout({ ...opts, tag: "v2" });
+    assert(r.ok && r.commit === fx.v2 && !r.already, JSON.stringify(r));
+    assert(headOf(fx.releaseDir) === fx.v2, "HEAD is not the v2 commit");
+    assert(isDetachedHead(fx.releaseDir), "HEAD is attached to a branch");
+    assert(
+      readFileSync(join(fx.releaseDir, "bin", "chamber.js"), "utf8") === releaseTree("v2", "1.0.2")["bin/chamber.js"],
+      "bin/chamber.js is not v2's",
+    );
+    assert(existsSync(join(fx.releaseDir, "CHANGES.md")), "v2's new file is missing");
+  });
+});
+
+test("release", "pinning the tag already checked out succeeds without moving", () => {
+  withReleaseFixture((fx) => {
+    const opts = { tag: "v2", sourceRoot: fx.source, releaseDir: fx.releaseDir };
+    assert(pinCheckout(opts).ok, "first pin refused");
+    const again = pinCheckout(opts);
+    assert(again.ok && again.already && again.commit === fx.v2, JSON.stringify(again));
+    assert(headOf(fx.releaseDir) === fx.v2, "HEAD moved");
+  });
+});
+
+test("release", "a missing tag, a branch name and a raw commit are refused", () => {
+  withReleaseFixture((fx) => {
+    const opts = { sourceRoot: fx.source, releaseDir: fx.releaseDir };
+    for (const tag of ["nope", "feature", fx.v1]) {
+      const r = pinCheckout({ ...opts, tag });
+      assert(!r.ok && r.reason.includes("git fetch:"), `${tag}: ${JSON.stringify(r)}`);
+      assert(!existsSync(fx.releaseDir), `a refused first pin of ${tag} left its clone behind`);
+    }
+    assert(pinCheckout({ ...opts, tag: "v1" }).ok, "v1 refused");
+    for (const tag of ["nope", "feature", fx.v2]) {
+      const r = pinCheckout({ ...opts, tag });
+      assert(!r.ok, `${tag} was pinned`);
+      assert(existsSync(fx.releaseDir), `refusing ${tag} removed an older checkout`);
+      assert(headOf(fx.releaseDir) === fx.v1, `refusing ${tag} moved HEAD`);
+    }
+  });
+});
+
+test("release", "a malformed tag name is refused before anything is created", () => {
+  withReleaseFixture((fx) => {
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      ["", "the tag name is empty"],
+      ["-v1", 'starts with "-"'],
+      ["v 1", "contains a space or a newline"],
+      ["v1\n", "contains a space or a newline"],
+      ["v1..x", "is not a valid tag name"],
+    ];
+    for (const [tag, why] of cases) {
+      const r = pinCheckout({ tag, sourceRoot: fx.source, releaseDir: fx.releaseDir });
+      assert(!r.ok && r.reason.includes(why), `${JSON.stringify(tag)}: ${JSON.stringify(r)}`);
+      assert(!existsSync(dirname(fx.releaseDir)), `${JSON.stringify(tag)} created a directory`);
+    }
+  });
+});
+
+test("release", "a tracked change in the release checkout stops pin", () => {
+  withReleaseFixture((fx) => {
+    const opts = { sourceRoot: fx.source, releaseDir: fx.releaseDir };
+    assert(pinCheckout({ ...opts, tag: "v1" }).ok, "v1 refused");
+    const bin = join(fx.releaseDir, "bin", "chamber.js");
+    writeFileSync(bin, "// edited\n");
+    const r = pinCheckout({ ...opts, tag: "v2" });
+    assert(!r.ok && r.reason.includes("has tracked changes"), JSON.stringify(r));
+    assert(headOf(fx.releaseDir) === fx.v1, "HEAD moved past a tracked change");
+    assert(readFileSync(bin, "utf8") === "// edited\n", "pin reset the tracked change");
+  });
+});
+
+test("release", "an untracked file the tag would overwrite stops pin with git's refusal", () => {
+  withReleaseFixture((fx) => {
+    const opts = { sourceRoot: fx.source, releaseDir: fx.releaseDir };
+    assert(pinCheckout({ ...opts, tag: "v1" }).ok, "v1 refused");
+    const mine = join(fx.releaseDir, "CHANGES.md");
+    writeFileSync(mine, "mine\n");
+    const r = pinCheckout({ ...opts, tag: "v2" });
+    // The file name, not git's English wording: git translates its messages.
+    assert(!r.ok && r.reason.includes("git checkout:") && r.reason.includes("CHANGES.md"), JSON.stringify(r));
+    assert(headOf(fx.releaseDir) === fx.v1, "HEAD moved");
+    assert(readFileSync(mine, "utf8") === "mine\n", "pin overwrote an untracked file");
+    // The refusal says how to finish the move, with this checkout's directory and
+    // this tag, and the command it prints works.
+    const hint = `git -C ${fx.releaseDir} checkout --force --detach v2`;
+    assert(!r.ok && r.reason.includes(hint), `no repair command in: ${JSON.stringify(r)}`);
+    const repaired = spawnSync("git", hint.split(" ").slice(1), { encoding: "utf8" });
+    assert(repaired.status === 0, `the printed repair failed: ${repaired.stderr}`);
+    assert(headOf(fx.releaseDir) === fx.v2, "the printed repair did not move the checkout to v2");
+  });
+});
+
+test("release", "a tag without bin/chamber.js is left unpinned", () => {
+  withReleaseFixture((fx) => {
+    const opts = { sourceRoot: fx.source, releaseDir: fx.releaseDir };
+    const fresh = pinCheckout({ ...opts, tag: "nobin" });
+    assert(!fresh.ok && fresh.reason.includes("has no bin/chamber.js"), JSON.stringify(fresh));
+    assert(!existsSync(fx.releaseDir), "a refused first pin left its clone behind");
+    assert(pinCheckout({ ...opts, tag: "v1" }).ok, "v1 refused");
+    const over = pinCheckout({ ...opts, tag: "nobin" });
+    assert(!over.ok, "nobin was pinned over v1");
+    assert(headOf(fx.releaseDir) === fx.v1, "HEAD left v1");
+    assert(existsSync(join(fx.releaseDir, "bin", "chamber.js")), "the older checkout lost bin/chamber.js");
+  });
+});
+
+test("release", "a release directory that is not its own git checkout is left alone", () => {
+  withReleaseFixture((fx) => {
+    mkdirSync(fx.releaseDir, { recursive: true });
+    writeFileSync(join(fx.releaseDir, "chamber.sqlite"), "db\n");
+    const plain = pinCheckout({ tag: "v1", sourceRoot: fx.source, releaseDir: fx.releaseDir });
+    assert(!plain.ok && plain.reason.includes("is not a git checkout"), JSON.stringify(plain));
+    assert(readFileSync(join(fx.releaseDir, "chamber.sqlite"), "utf8") === "db\n", "pin touched a directory it does not own");
+    assert(!existsSync(join(fx.releaseDir, ".git")), "pin initialised a directory it does not own");
+
+    // Inside another repository, `git -C` finds the enclosing checkout. Pin
+    // must not take that checkout for the release directory and fetch into it.
+    const nested = join(fx.source, "nested");
+    mkdirSync(nested);
+    const inner = pinCheckout({ tag: "v1", sourceRoot: fx.source, releaseDir: nested });
+    assert(!inner.ok && inner.reason.includes("is not a git checkout"), JSON.stringify(inner));
+    assert(
+      spawnSync("git", ["-C", fx.source, "rev-parse", "--verify", "--quiet", "refs/tags/v1"]).status !== 0,
+      "pin fetched into the enclosing repository",
+    );
+  });
+});
+
+test("release", "a dangling symlink at the release directory is left alone", () => {
+  withReleaseFixture((fx) => {
+    mkdirSync(dirname(fx.releaseDir), { recursive: true });
+    symlinkSync(join(fx.root, "missing-target"), fx.releaseDir);
+    const r = pinCheckout({ tag: "v1", sourceRoot: fx.source, releaseDir: fx.releaseDir });
+    assert(!r.ok && r.reason.includes("is not a git checkout"), JSON.stringify(r));
+    assert(lstatSync(fx.releaseDir).isSymbolicLink(), "pin removed the user's symlink");
+  });
+});
+
+test("release", "a tag moved on origin is refused, not followed", () => {
+  withReleaseFixture((fx) => {
+    const opts = { tag: "v1", sourceRoot: fx.source, releaseDir: fx.releaseDir };
+    assert(pinCheckout(opts).ok, "first pin refused");
+    fixtureGit(fx.origin, ["tag", "-f", "v1", fx.v2]);
+    const r = pinCheckout(opts);
+    assert(!r.ok && r.reason.includes("git fetch:"), JSON.stringify(r));
+    assert(headOf(fx.releaseDir) === fx.v1, "HEAD followed a tag that moved on origin");
+  });
+});
+
+test("release", "a release checkout with another origin is left alone", () => {
+  withReleaseFixture((fx) => {
+    const opts = { sourceRoot: fx.source, releaseDir: fx.releaseDir };
+    assert(pinCheckout({ ...opts, tag: "v1" }).ok, "v1 refused");
+    fixtureGit(fx.releaseDir, ["remote", "set-url", "origin", join(fx.root, "elsewhere")]);
+    const r = pinCheckout({ ...opts, tag: "v2" });
+    assert(!r.ok && r.reason.includes("fetches from"), JSON.stringify(r));
+    assert(headOf(fx.releaseDir) === fx.v1, "HEAD moved");
+  });
+});
+
+test("release", "a release checkout with dist/ stops pin before HEAD moves", () => {
+  withReleaseFixture((fx) => {
+    const opts = { sourceRoot: fx.source, releaseDir: fx.releaseDir };
+    assert(pinCheckout({ ...opts, tag: "v1" }).ok, "v1 refused");
+    mkdirSync(join(fx.releaseDir, "dist"));
+    writeFileSync(join(fx.releaseDir, "dist", "cli.js"), "// stale\n");
+    const r = pinCheckout({ ...opts, tag: "v2" });
+    assert(!r.ok && r.reason.includes("dist exists"), JSON.stringify(r));
+    assert(headOf(fx.releaseDir) === fx.v1, "HEAD moved");
+    assert(existsSync(join(fx.releaseDir, "dist", "cli.js")), "pin removed dist/");
+  });
+});
+
+test("release", "pin runs only from a checkout that has an origin", () => {
+  withReleaseFixture((fx) => {
+    const installed = join(fx.root, "lib", "node_modules", "@bu7umaid", "chamber");
+    mkdirSync(installed, { recursive: true });
+    const a = pinCheckout({ tag: "v1", sourceRoot: installed, releaseDir: fx.releaseDir });
+    assert(!a.ok && a.reason.includes("is not a git checkout"), JSON.stringify(a));
+
+    // A package installed into some project's node_modules sits inside that
+    // project's repository, and `git -C` would report the project's origin.
+    const vendored = join(fx.source, "node_modules", "@bu7umaid", "chamber");
+    mkdirSync(vendored, { recursive: true });
+    const b = pinCheckout({ tag: "v1", sourceRoot: vendored, releaseDir: fx.releaseDir });
+    assert(!b.ok && b.reason.includes("is not a git checkout"), JSON.stringify(b));
+
+    const lonely = join(fx.root, "no-origin");
+    fixtureGit(fx.root, ["init", "-q", "-b", "main", lonely]);
+    const c = pinCheckout({ tag: "v1", sourceRoot: lonely, releaseDir: fx.releaseDir });
+    assert(!c.ok && c.reason.includes("has no origin remote"), JSON.stringify(c));
+
+    assert(!existsSync(dirname(fx.releaseDir)), "a refused source created a directory");
+  });
+});
+
+/**
+ * A launchctl that models what launchd holds: `loadedScript` is the script of
+ * the definition it is running, or null when nothing is loaded. `list` shows it
+ * the way macOS does, in a ProgramArguments block, and exits 113 when nothing
+ * is loaded. `load` reads the plist file and, like launchd, keeps the old
+ * definition when one is already loaded. `load: "fails"` exits non-zero;
+ * `load: "lies"` exits 0 and loads nothing; `load: "stale"` exits 0 and loads
+ * BARE_SCRIPT whatever the plist says. `unload: "fails"` exits non-zero and
+ * leaves the agent loaded; `unload: "lies"` exits 0 and changes nothing.
+ */
+function fakeLaunchctl(start: {
+  loaded: boolean;
+  script?: string;
+  load?: "ok" | "fails" | "lies" | "stale";
+  unload?: "ok" | "fails" | "lies";
+}): {
+  run: Launchctl;
+  calls: string[];
+} {
+  let loadedScript: string | null = start.loaded ? (start.script ?? BARE_SCRIPT) : null;
+  const calls: string[] = [];
+  const done = (status: number, stdout = "", stderr = ""): LaunchctlResult => ({ status, stdout, stderr });
+  const run: Launchctl = (args) => {
+    calls.push(args.join(" "));
+    switch (args[0]) {
+      case "list":
+        if (loadedScript === null) return done(113, "", `Could not find service "${JOB_LABEL}" in domain for port`);
+        return done(
+          0,
+          `{\n\t"Label" = "${JOB_LABEL}";\n\t"ProgramArguments" = (\n\t\t"/bin/sh";\n\t\t"-lc";\n\t\t"${loadedScript}";\n\t);\n};\n`,
+        );
+      case "unload":
+        if (start.unload === "fails") return done(5, "", "Unload failed: 5: Input/output error");
+        if (start.unload !== "lies") loadedScript = null;
+        return done(0);
+      case "load": {
+        if (start.load === "fails") return done(5, "", "Load failed: 5: Input/output error");
+        if (start.load === "lies" || loadedScript !== null) return done(0);
+        if (start.load === "stale") {
+          loadedScript = BARE_SCRIPT;
+          return done(0);
+        }
+        const read = readJobPlist(readFileSync(args[1] ?? "", "utf8"));
+        assert(read.ok, "the fake launchctl was asked to load a plist Chamber does not recognise");
+        loadedScript = read.form === "pinned" ? PINNED_SCRIPT : BARE_SCRIPT;
+        return done(0);
+      }
+      default:
+        return done(64, "", `unexpected launchctl ${args.join(" ")}`);
+    }
+  };
+  return { run, calls };
+}
+
+/**
+ * The environment pin's proof run gets. The job runs under `/bin/sh -lc`, and a
+ * login shell on Linux resets PATH from /etc/profile, which drops the directory
+ * `node` was found in on a CI runner. A throwaway HOME whose .profile puts this
+ * process's node back stands in for the profile a real user has.
+ */
+function loginEnv(fx: ReleaseFixture): NodeJS.ProcessEnv {
+  const home = join(fx.root, "home");
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, ".profile"), `PATH="${dirname(process.execPath)}:$PATH"\nexport PATH\n`);
+  return { ...process.env, HOME: home };
+}
+
+function pinOpts(fx: ReleaseFixture, tag: string, launchctl: Launchctl): PinOptions {
+  return {
+    tag,
+    sourceRoot: fx.source,
+    releaseDir: fx.releaseDir,
+    plistPath: fx.plistPath,
+    launchctl,
+    env: loginEnv(fx),
+  };
+}
+
+function writePlistFile(path: string, xml: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, xml);
+}
+
+function plistForm(path: string): string {
+  const read = readJobPlist(readFileSync(path, "utf8"));
+  return read.ok ? read.form : `refused: ${read.reason}`;
+}
+
+test("release", "pin points a loaded bare job at the release checkout and reloads it", () => {
+  withReleaseFixture((fx) => {
+    writePlistFile(fx.plistPath, jobPlistXml(BARE_SCRIPT));
+    const lc = fakeLaunchctl({ loaded: true });
+    const r = pinRelease(pinOpts(fx, "v1", lc.run));
+    assert(r.code === 0, r.err.join("\n"));
+    assert(headOf(fx.releaseDir) === fx.v1, "HEAD is not v1");
+    assert(plistForm(fx.plistPath) === "pinned", plistForm(fx.plistPath));
+    assert(
+      JSON.stringify(lc.calls) ===
+        JSON.stringify([`list ${JOB_LABEL}`, `unload ${fx.plistPath}`, `list ${JOB_LABEL}`, `load ${fx.plistPath}`, `list ${JOB_LABEL}`]),
+      lc.calls.join(" | "),
+    );
+    assert(r.out.some((l) => l.includes("is on v1")), r.out.join("\n"));
+    assert(r.out.some((l) => l.includes(`reloaded ${JOB_LABEL}`)), r.out.join("\n"));
+  });
+});
+
+test("release", "an agent that was not loaded is loaded, not unloaded", () => {
+  withReleaseFixture((fx) => {
+    writePlistFile(fx.plistPath, jobPlistXml(BARE_SCRIPT));
+    const lc = fakeLaunchctl({ loaded: false });
+    const r = pinRelease(pinOpts(fx, "v1", lc.run));
+    assert(r.code === 0, r.err.join("\n"));
+    assert(
+      JSON.stringify(lc.calls) === JSON.stringify([`list ${JOB_LABEL}`, `load ${fx.plistPath}`, `list ${JOB_LABEL}`]),
+      lc.calls.join(" | "),
+    );
+    assert(r.out.some((l) => l.includes(`loaded ${JOB_LABEL}`)), r.out.join("\n"));
+  });
+});
+
+test("release", "pinning the tag already checked out still checks the plist", () => {
+  withReleaseFixture((fx) => {
+    writePlistFile(fx.plistPath, jobPlistXml(BARE_SCRIPT));
+    assert(pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: true }).run)).code === 0, "first pin failed");
+
+    // The bare template was copied over the pinned job again.
+    writePlistFile(fx.plistPath, jobPlistXml(BARE_SCRIPT));
+    const again = fakeLaunchctl({ loaded: true });
+    const r = pinRelease(pinOpts(fx, "v1", again.run));
+    assert(r.code === 0, r.err.join("\n"));
+    assert(r.out.some((l) => l.includes("is already on v1")), r.out.join("\n"));
+    assert(plistForm(fx.plistPath) === "pinned", plistForm(fx.plistPath));
+    assert(again.calls.includes(`load ${fx.plistPath}`), again.calls.join(" | "));
+
+    // A pinned plist is not rewritten, but a loaded agent is still reloaded:
+    // launchd keeps the definition it loaded, not the file on disk.
+    const before = readFileSync(fx.plistPath, "utf8");
+    const idle = fakeLaunchctl({ loaded: true });
+    const r2 = pinRelease(pinOpts(fx, "v1", idle.run));
+    assert(r2.code === 0, r2.err.join("\n"));
+    assert(readFileSync(fx.plistPath, "utf8") === before, "a pinned plist was rewritten");
+    assert(
+      JSON.stringify(idle.calls) ===
+        JSON.stringify([`list ${JOB_LABEL}`, `unload ${fx.plistPath}`, `list ${JOB_LABEL}`, `load ${fx.plistPath}`, `list ${JOB_LABEL}`]),
+      idle.calls.join(" | "),
+    );
+    assert(r2.out.some((l) => l.includes(`reloaded ${JOB_LABEL}`)), r2.out.join("\n"));
+  });
+});
+
+test("release", "a re-run after a failed unload still reloads the pinned job", () => {
+  withReleaseFixture((fx) => {
+    writePlistFile(fx.plistPath, jobPlistXml(BARE_SCRIPT));
+    const failed = pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: true, unload: "fails" }).run));
+    assert(failed.code === 1, "a failed unload exited 0");
+    assert(failed.err.some((l) => l.includes("launchctl unload failed")), failed.err.join("\n"));
+    assert(plistForm(fx.plistPath) === "pinned", plistForm(fx.plistPath));
+    assert(headOf(fx.releaseDir) === fx.v1, "HEAD is not v1");
+
+    // The plist on disk is pinned, but launchd still holds the bare job.
+    const rerun = fakeLaunchctl({ loaded: true });
+    const r = pinRelease(pinOpts(fx, "v1", rerun.run));
+    assert(r.code === 0, r.err.join("\n"));
+    assert(
+      JSON.stringify(rerun.calls) ===
+        JSON.stringify([`list ${JOB_LABEL}`, `unload ${fx.plistPath}`, `list ${JOB_LABEL}`, `load ${fx.plistPath}`, `list ${JOB_LABEL}`]),
+      rerun.calls.join(" | "),
+    );
+    assert(r.out.some((l) => l.includes(`reloaded ${JOB_LABEL}`)), r.out.join("\n"));
+  });
+});
+
+test("release", "a job with another script stops pin before HEAD moves", () => {
+  withReleaseFixture((fx) => {
+    assert(pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: false }).run)).code === 0, "first pin failed");
+    const edited = jobPlistXml(`${BARE_SCRIPT}\necho extra`);
+    writePlistFile(fx.plistPath, edited);
+    const lc = fakeLaunchctl({ loaded: true });
+    const r = pinRelease(pinOpts(fx, "v2", lc.run));
+    assert(r.code === 1, "pin accepted an edited job");
+    assert(r.err.some((l) => l.startsWith("chamber pin: ") && l.includes(fx.plistPath)), r.err.join("\n"));
+    assert(headOf(fx.releaseDir) === fx.v1, "HEAD moved before the plist was checked");
+    assert(readFileSync(fx.plistPath, "utf8") === edited, "the edited plist was changed");
+    assert(lc.calls.length === 0, lc.calls.join(" | "));
+
+    rmSync(fx.releaseDir, { recursive: true, force: true });
+    const fresh = pinRelease(pinOpts(fx, "v1", lc.run));
+    assert(fresh.code === 1, "pin accepted an edited job on a first pin");
+    assert(!existsSync(fx.releaseDir), "a first pin cloned before the plist was checked");
+  });
+});
+
+test("release", "a missing plist still pins the checkout and exits 0", () => {
+  withReleaseFixture((fx) => {
+    const lc = fakeLaunchctl({ loaded: false });
+    const r = pinRelease(pinOpts(fx, "v1", lc.run));
+    assert(r.code === 0, r.err.join("\n"));
+    assert(headOf(fx.releaseDir) === fx.v1, "HEAD is not v1");
+    assert(r.out.some((l) => l.includes(`no LaunchAgent was installed at ${fx.plistPath}`)), r.out.join("\n"));
+    assert(lc.calls.length === 0, lc.calls.join(" | "));
+    assert(!existsSync(fx.plistPath), "pin created a plist");
+  });
+});
+
+test("release", "a failed reload exits non-zero and keeps the checkout and the plist", () => {
+  withReleaseFixture((fx) => {
+    writePlistFile(fx.plistPath, jobPlistXml(BARE_SCRIPT));
+    const lc = fakeLaunchctl({ loaded: true, load: "fails" });
+    const r = pinRelease(pinOpts(fx, "v1", lc.run));
+    assert(r.code === 1, "a failed load exited 0");
+    assert(r.err.some((l) => l.includes("launchctl load failed")), r.err.join("\n"));
+    assert(
+      JSON.stringify(lc.calls) ===
+        JSON.stringify([`list ${JOB_LABEL}`, `unload ${fx.plistPath}`, `list ${JOB_LABEL}`, `load ${fx.plistPath}`]),
+      lc.calls.join(" | "),
+    );
+    assert(
+      r.err.some((l) => l.includes("the agent is now unloaded")),
+      `a failed load after a successful unload did not say the agent is unloaded:\n${r.err.join("\n")}`,
+    );
+    assert(headOf(fx.releaseDir) === fx.v1, "the release checkout is no longer at v1, so the failure rolled it back");
+    assert(plistForm(fx.plistPath) === "pinned", "the plist is no longer pinned, so the failure rolled it back");
+
+    // An agent that was not loaded has nothing to be "now unloaded".
+    const idle = pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: false, load: "fails" }).run));
+    assert(idle.code === 1, "a failed load exited 0");
+    assert(!idle.err.some((l) => l.includes("now unloaded")), idle.err.join("\n"));
+  });
+});
+
+test("release", "a reload that leaves the old definition loaded is a failure", () => {
+  withReleaseFixture((fx) => {
+    writePlistFile(fx.plistPath, jobPlistXml(BARE_SCRIPT));
+    const lc = fakeLaunchctl({ loaded: true, unload: "lies" });
+    const r = pinRelease(pinOpts(fx, "v1", lc.run));
+    assert(r.code === 1, "an unload that changed nothing was reported as a reload");
+    assert(
+      r.err.some((l) => l.includes(`launchctl unload exited 0 but ${JOB_LABEL} is still loaded`)),
+      r.err.join("\n"),
+    );
+    assert(!lc.calls.some((c) => c.startsWith("load ")), `load ran after an unload that did not unload: ${lc.calls.join(" | ")}`);
+    assert(plistForm(fx.plistPath) === "pinned", plistForm(fx.plistPath));
+    assert(headOf(fx.releaseDir) === fx.v1, "HEAD is not v1");
+  });
+});
+
+test("release", "a load that leaves another script running is a failure", () => {
+  withReleaseFixture((fx) => {
+    writePlistFile(fx.plistPath, jobPlistXml(PINNED_SCRIPT));
+    const lc = fakeLaunchctl({ loaded: true, script: BARE_SCRIPT, load: "stale" });
+    const r = pinRelease(pinOpts(fx, "v1", lc.run));
+    assert(r.code === 1, "a job running the bare script was reported as pinned");
+    assert(
+      r.err.some((l) => l.includes(`${JOB_LABEL} is loaded but launchd is not running the pinned script`)),
+      r.err.join("\n"),
+    );
+    assert(
+      r.err.some((l) => l.includes(`launchctl unload ${fx.plistPath}`) && l.includes(`launchctl load ${fx.plistPath}`)),
+      `no manual reload command:\n${r.err.join("\n")}`,
+    );
+    assert(!r.out.some((l) => l.includes(`reloaded ${JOB_LABEL}`)), r.out.join("\n"));
+  });
+});
+
+test("release", "a load that exits 0 without loading the agent is a failure", () => {
+  withReleaseFixture((fx) => {
+    writePlistFile(fx.plistPath, jobPlistXml(BARE_SCRIPT));
+    const r = pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: false, load: "lies" }).run));
+    assert(r.code === 1, "an agent that never loaded was reported loaded");
+    assert(r.err.some((l) => l.includes("is not loaded")), r.err.join("\n"));
+  });
+});
+
+test("release", "a pin that fails writes no plist and calls no launchctl", () => {
+  withReleaseFixture((fx) => {
+    const bare = jobPlistXml(BARE_SCRIPT);
+    writePlistFile(fx.plistPath, bare);
+    const missing = fakeLaunchctl({ loaded: true });
+    const r = pinRelease(pinOpts(fx, "nope", missing.run));
+    assert(r.code === 1, "a missing tag was pinned");
+    assert(readFileSync(fx.plistPath, "utf8") === bare, "a failed pin wrote the plist");
+    assert(missing.calls.length === 0, missing.calls.join(" | "));
+    assert(!existsSync(fx.releaseDir), "a failed first pin left its clone behind");
+
+    rmSync(fx.plistPath);
+    assert(pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: false }).run)).code === 0, "v1 failed");
+    writeFileSync(join(fx.releaseDir, "CHANGES.md"), "mine\n");
+    writePlistFile(fx.plistPath, bare);
+    const blocked = fakeLaunchctl({ loaded: true });
+    const r2 = pinRelease(pinOpts(fx, "v2", blocked.run));
+    assert(r2.code === 1 && r2.err.join("\n").includes("CHANGES.md"), r2.err.join("\n"));
+    assert(readFileSync(fx.plistPath, "utf8") === bare, "git refused the checkout and the plist was still written");
+    assert(blocked.calls.length === 0, blocked.calls.join(" | "));
+    assert(headOf(fx.releaseDir) === fx.v1, "HEAD moved");
+  });
+});
+
+const PIN_CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+
+// CHAMBER_DB and CHAMBER_CONFIG point into the throwaway HOME as well. Before
+// `pin` is routed, the CLI falls through to config load and opens a database,
+// and that run must not reach the real one through an inherited variable.
+function runPinCli(home: string, args: readonly string[]): { status: number | null; stderr: string } {
+  const r = spawnSync(process.execPath, ["--experimental-strip-types", PIN_CLI, "pin", ...args], {
+    encoding: "utf8",
+    timeout: 30_000,
+    env: {
+      ...process.env,
+      HOME: home,
+      CHAMBER_DB: join(home, "never.sqlite"),
+      CHAMBER_CONFIG: join(home, "never.json"),
+    },
+  });
+  assert(r.error === undefined, `launch failed: ${r.error}`);
+  return { status: r.status, stderr: r.stderr ?? "" };
+}
+
+test("release", "chamber pin takes exactly one tag", () => {
+  const home = mkdtempSync(join(tmpdir(), "chamber-pin-home-"));
+  try {
+    for (const args of [[], ["v1", "v2"]]) {
+      const r = runPinCli(home, args);
+      assert(r.status === 1, `pin ${args.join(" ")}: status ${r.status}\n${r.stderr}`);
+      assert(r.stderr.includes("usage: chamber pin <tag>"), r.stderr);
+    }
+    assert(!existsSync(join(home, ".local")), "a usage error created a directory under HOME");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("release", "chamber pin refuses a flag-shaped tag before touching HOME", () => {
+  const home = mkdtempSync(join(tmpdir(), "chamber-pin-home-"));
+  try {
+    const r = runPinCli(home, ["-x"]);
+    assert(r.status === 1, `status ${r.status}\n${r.stderr}`);
+    assert(r.stderr.includes('chamber pin: the tag name "-x" starts with "-"'), r.stderr);
+    assert(!existsSync(join(home, ".local")), "a refused pin created the release directory");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("config", "package.json, server.json, the plugin, the served MCP version and the changelog name one version", () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version: string };
+  // The plugin runs the npm package at the version its args pin. A pin behind
+  // package.json installs a published release that predates the flags the
+  // args pass: 0.1.9 dropped --notes without a word and every check came back
+  // NOT_FOUND.
+  const plugin = JSON.parse(readFileSync(join(root, "plugin", ".claude-plugin", "plugin.json"), "utf8")) as {
+    version: string;
+    mcpServers: Record<string, { command: string; args: string[] }>;
+  };
+  // plugin.json runs `node ${CLAUDE_PLUGIN_ROOT}/launch.mjs <npm spec> ...`: the pin is the argument after the launcher.
+  const server = plugin.mcpServers["chamber"];
+  assert(server?.command === "node" && server.args[0]?.endsWith("/launch.mjs") === true, `the plugin does not run node on launch.mjs: ${JSON.stringify(server)}`);
+  const pinned = /^@bu7umaid\/chamber@(.+)$/.exec(server.args[1] ?? "")?.[1];
+  // The skill gives the line for running the server outside Claude Code, with its own copy of the pin.
+  const skillPins = [
+    ...new Set(
+      [...readFileSync(join(root, "plugin", "skills", "chamber-check", "SKILL.md"), "utf8").matchAll(/@bu7umaid\/chamber@(\d+\.\d+\.\d+)/g)].map((m) => m[1]),
+    ),
+  ].join(",");
+  const registry = JSON.parse(readFileSync(join(root, "server.json"), "utf8")) as {
+    version: string;
+    packages: { version: string }[];
+  };
+  const released = /^## (?!Unreleased\b)(\S+)/m.exec(readFileSync(join(root, "CHANGELOG.md"), "utf8"));
+  assert(released !== null, "CHANGELOG.md has no released heading");
+
+  // The version the running server reports, not a constant read out of its
+  // source: a hand-typed copy and a reader of package.json look identical to a
+  // grep and differ only here.
+  const home = mkdtempSync(join(tmpdir(), "chamber-version-"));
+  try {
+    const initialize = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "version-test", version: "0" } },
+    };
+    const run = spawnSync(process.execPath, ["--experimental-strip-types", join(root, "src", "mcp_server.ts")], {
+      encoding: "utf8",
+      timeout: 30_000,
+      input: `${JSON.stringify(initialize)}\n`,
+      env: {
+        ...process.env,
+        HOME: home,
+        CHAMBER_DB: join(home, "never.sqlite"),
+        CHAMBER_CONFIG: join(home, "never.json"),
+      },
+    });
+    assert(run.error === undefined, `launch failed: ${run.error}`);
+    const line = (run.stdout ?? "").split("\n").find((l) => l.includes('"id":1'));
+    assert(line !== undefined, `no initialize reply: ${run.stdout} ${run.stderr}`);
+    const reply = JSON.parse(line) as { result?: { serverInfo?: { version?: string } } };
+    const seen: Record<string, string | undefined> = {
+      "package.json": pkg.version,
+      "server.json version": registry.version,
+      "server.json packages[0].version": registry.packages[0]?.version,
+      "CHANGELOG.md first released heading": released[1],
+      "plugin/.claude-plugin/plugin.json version": plugin.version,
+      "plugin/.claude-plugin/plugin.json npx pin": pinned,
+      "plugin/skills/chamber-check/SKILL.md npx pin": skillPins,
+      "mcp_server serverInfo.version": reply.result?.serverInfo?.version,
+    };
+    assert(new Set(Object.values(seen)).size === 1, `the version sites disagree: ${JSON.stringify(seen, null, 2)}`);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("config", "CI pins its actions by SHA, installs Python by hash, scans both images, audits and scans history", () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const ci = readFileSync(join(root, ".github", "workflows", "ci.yml"), "utf8");
+
+  // Every action is a full commit SHA. A tag is a pointer its owner can move.
+  const uses = [...ci.matchAll(/^\s*(?:-\s+)?uses:\s*(\S+)/gm)].map((m) => m[1] ?? "");
+  assert(uses.length >= 8, `expected the workflow's actions, found ${uses.length}`);
+  for (const u of uses) {
+    assert(/^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/.test(u), `action not pinned by a full commit SHA: ${u}`);
+  }
+
+  // Both Python installs read the hash-pinned file and refuse anything else.
+  const pips = ci.split("\n").filter((l) => /\bpip install\b/.test(l));
+  assert(pips.length === 2, `expected two pip install lines, found ${pips.length}`);
+  for (const l of pips) {
+    assert(
+      l.includes("--require-hashes") && l.includes("-r scripts/requirements-embed.txt"),
+      `pip install without --require-hashes from the pinned file: ${l.trim()}`,
+    );
+  }
+
+  // The lock itself: every requirement has a hash, and the command that made it
+  // is recorded in its first lines.
+  const lock = readFileSync(join(root, "scripts", "requirements-embed.txt"), "utf8");
+  assert(lock.split("\n").slice(0, 3).join("\n").includes("uv pip compile"), "the lock does not record its command");
+  let name: string | null = null;
+  const hashes = new Map<string, number>();
+  for (const line of lock.split("\n")) {
+    const req = /^([A-Za-z0-9][A-Za-z0-9._-]*)==\S+/.exec(line);
+    if (req !== null) {
+      name = req[1] ?? null;
+      hashes.set(name ?? "", 0);
+    } else if (name !== null && /^\s+--hash=sha256:[0-9a-f]{64}\b/.test(line)) {
+      hashes.set(name, (hashes.get(name) ?? 0) + 1);
+    }
+  }
+  for (const want of ["numpy", "onnxruntime", "tokenizers"]) {
+    assert(hashes.has(want), `${want} is not in the lock`);
+  }
+  for (const [pkg, n] of hashes) assert(n > 0, `${pkg} is pinned without a hash`);
+
+  // Both images are built and scanned under the same gate.
+  assert(/dockerfile:\s*Dockerfile\s*$/m.test(ci), "the image job does not build ./Dockerfile");
+  assert(/dockerfile:\s*deploy\/Dockerfile\s*$/m.test(ci), "the image job does not build deploy/Dockerfile");
+  assert((ci.match(/ignore-unfixed: true/g) ?? []).length === 1, "expected one fixable-only gate");
+  assert(ci.includes("exit-code: '1'") && ci.includes("severity: HIGH,CRITICAL"), "the image gate lost its severity or exit code");
+
+  // Dependency audit and a secret scan over the whole history.
+  assert(ci.includes("npm audit --audit-level=high"), "no npm audit step");
+  // The audit job is a closed set: checkout, setup-node, then exactly `npm ci`
+  // and the audit, with nothing that lets the job pass when npm audit fails.
+  // A substring check on the command cannot see `|| true` after it.
+  const ciLines = ci.split("\n");
+  const auditAt = ciLines.indexOf("  audit:");
+  assert(auditAt >= 0, "the workflow has no audit job");
+  let auditEnd = auditAt + 1;
+  while (auditEnd < ciLines.length && !/^ {0,2}\S/.test(ciLines[auditEnd] ?? "")) auditEnd += 1;
+  const auditJob = ciLines.slice(auditAt, auditEnd).join("\n");
+  const auditRuns = [...auditJob.matchAll(/^\s*- run: (.+?)\s*$/gm)].map((m) => m[1]);
+  assert(
+    JSON.stringify(auditRuns) === JSON.stringify(["npm ci", "npm audit --audit-level=high"]),
+    `the audit job must run exactly npm ci and npm audit --audit-level=high, got ${JSON.stringify(auditRuns)}`,
+  );
+  assert(!/continue-on-error|^\s+if:/m.test(auditJob), "the audit job can pass when npm audit fails (continue-on-error or if:)");
+  assert(/fetch-depth:\s*0/.test(ci), "the secret scan does not fetch the full history");
+  assert(ci.includes("gitleaks git "), "no gitleaks history scan");
+  assert(/GITLEAKS_SHA256:\s*[0-9a-f]{64}\b/.test(ci), "the gitleaks download is not checked against a SHA-256");
+
+  const bot = readFileSync(join(root, ".github", "dependabot.yml"), "utf8");
+  for (const [eco, dir] of [
+    ["npm", "/"],
+    ["github-actions", "/"],
+    ["docker", "/"],
+    ["docker", "/deploy"],
+  ] as const) {
+    const entry = new RegExp(`package-ecosystem:\\s*${eco}\\s*\\n\\s*directory:\\s*${dir.replace("/", "\\/")}\\s*\\n\\s*schedule:\\s*\\n\\s*interval:\\s*weekly`);
+    assert(entry.test(bot), `dependabot.yml has no weekly ${eco} entry for ${dir}`);
+  }
+});
+
+// ─── MiniLM weights are checked before they are loaded ──────────────────────
+
+const REAL_MODEL_DIR = fileURLToPath(new URL("../models/minilm", import.meta.url));
+
+function sha256Hex(bytes: Buffer): string {
+  return nodeCreateHash("sha256").update(bytes).digest("hex");
+}
+
+/** The two hashes the shipped models/minilm/VERSION records. */
+function recordedHashes(): { weights: string; tokenizer: string } {
+  const real = readFileSync(join(REAL_MODEL_DIR, "VERSION"), "utf8");
+  const w = /^SHA-256:\s*([0-9a-f]{64})\s*$/m.exec(real);
+  const t = /^Vocab-SHA-256:\s*([0-9a-f]{64})\s*$/m.exec(real);
+  assert(w !== null && t !== null, "models/minilm/VERSION lacks a SHA-256 or a Vocab-SHA-256 line");
+  return { weights: w[1]!, tokenizer: t[1]! };
+}
+
+/** What a file in a directory CHAMBER_MINILM_DIR names is: a link to the shipped one, a copy of it, or other bytes. */
+type ModelFile = "real" | "copy" | Buffer;
+
+/**
+ * A directory CHAMBER_MINILM_DIR can name. "real" is a symlink to the shipped
+ * file, so nothing is copied and the file must only be read; "copy" is a private
+ * copy a test may overwrite; a Buffer is written as the file. `ownVersion`, when
+ * given, is written as the directory's own VERSION, which the embedder ignores.
+ */
+function minilmDirWith(opts: { weights?: ModelFile; tokenizer?: ModelFile; ownVersion?: string }): string {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-dir-"));
+  for (const [name, what] of [
+    ["model_quantized.onnx", opts.weights ?? "real"],
+    ["tokenizer.json", opts.tokenizer ?? "real"],
+  ] as const) {
+    if (what === "real") symlinkSync(join(REAL_MODEL_DIR, name), join(dir, name));
+    else writeFileSync(join(dir, name), what === "copy" ? readFileSync(join(REAL_MODEL_DIR, name)) : what);
+  }
+  if (opts.ownVersion !== undefined) writeFileSync(join(dir, "VERSION"), opts.ownVersion);
+  return dir;
+}
+
+const NOT_THE_WEIGHTS = Buffer.from("these are not the MiniLM weights\n");
+const NOT_THE_TOKENIZER = Buffer.from('{"not": "the MiniLM tokenizer"}\n');
+
+/**
+ * A directory whose weights are not the ones VERSION records. `expected` is the
+ * hash VERSION records, `actualDigest` is what the file in the directory hashes to.
+ */
+function tamperedWeights(): { dir: string; expected: string; actualDigest: string } {
+  return {
+    dir: minilmDirWith({ weights: NOT_THE_WEIGHTS }),
+    expected: recordedHashes().weights,
+    actualDigest: sha256Hex(NOT_THE_WEIGHTS),
+  };
+}
+
+/**
+ * A package root of its own: a copy of the script whose models/minilm/VERSION is
+ * `version` (null: no such file). The weights and the tokenizer are links to the
+ * shipped ones, so the files hash as they should and only VERSION varies.
+ */
+function fakePackage(version: string | Buffer | null): { root: string; script: string } {
+  const root = mkdtempSync(join(tmpdir(), "chamber-fake-package-"));
+  mkdirSync(join(root, "scripts"));
+  mkdirSync(join(root, "models", "minilm"), { recursive: true });
+  const script = join(root, "scripts", "embed_minilm.py");
+  writeFileSync(script, readFileSync(EMBED_SCRIPT));
+  for (const name of ["model_quantized.onnx", "tokenizer.json"]) {
+    symlinkSync(join(REAL_MODEL_DIR, name), join(root, "models", "minilm", name));
+  }
+  if (version !== null) writeFileSync(join(root, "models", "minilm", "VERSION"), version);
+  return { root, script };
+}
+
+const EMBED_SCRIPT = fileURLToPath(new URL("../scripts/embed_minilm.py", import.meta.url));
+
+/**
+ * Run the script with embedPython(). `dir` is CHAMBER_MINILM_DIR (null: unset, so the
+ * shipped model); `script` is another copy of the script, as fakePackage makes.
+ */
+function runEmbedScript(
+  dir: string | null,
+  args: readonly string[],
+  input?: string,
+  pythonFlags: readonly string[] = [],
+  script: string = EMBED_SCRIPT,
+): { status: number | null; stdout: string; stderr: string } {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (dir === null) delete env.CHAMBER_MINILM_DIR;
+  else env.CHAMBER_MINILM_DIR = dir;
+  const r = spawnSync(embedPython(), [...pythonFlags, script, ...args], {
+    encoding: "utf8",
+    input,
+    timeout: 120_000,
+    env,
+  });
+  assert(r.error === undefined, `${embedPython()} did not run: ${r.error}`);
+  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+}
+
+test("config", "weights that do not match VERSION exit 3 in every mode, naming both hashes", () => {
+  const bad = tamperedWeights();
+  const dir = bad.dir;
+  try {
+    for (const [label, args, input] of [
+      ["one-shot", ["a sentence"], undefined],
+      ["--json -", ["--json", "-"], '["a sentence"]'],
+      ["--serve", ["--serve"], '["a sentence"]\n'],
+    ] as const) {
+      const r = runEmbedScript(dir, args, input);
+      assert(r.status === 3, `${label}: exit ${r.status}, stderr ${r.stderr}`);
+      assert(r.stdout === "", `${label}: wrote a reply before refusing: ${r.stdout}`);
+      const lines = r.stderr.trim().split("\n");
+      assert(lines.length === 1, `${label}: expected one stderr line, got ${lines.length}: ${r.stderr}`);
+      assert(
+        lines[0]!.includes(bad.actualDigest) && lines[0]!.includes(bad.expected),
+        `${label}: the line must name both hashes: ${lines[0]}`,
+      );
+    }
+    // The hash is checked before numpy and onnxruntime are imported, so the
+    // refusal needs neither installed.
+    const traced = runEmbedScript(dir, ["a sentence"], undefined, ["-X", "importtime"]);
+    assert(traced.status === 3, `importtime run: exit ${traced.status}`);
+    assert(
+      !traced.stderr.includes("numpy") && !traced.stderr.includes("onnxruntime"),
+      "the script imported numpy or onnxruntime before checking the weights",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("config", "a missing or unreadable VERSION, or one without exactly one of each hash, also exits 3", () => {
+  const { weights, tokenizer } = recordedHashes();
+  const both = `SHA-256:  ${weights}\nVocab-SHA-256:  ${tokenizer}\n`;
+  for (const [label, version, want] of [
+    ["missing VERSION", null, "cannot read"],
+    ["not UTF-8", Buffer.from([0xff, 0xfe, 0xfd]), "is not UTF-8"],
+    ["no SHA-256 line", `File: model_quantized.onnx\nVocab-SHA-256:  ${tokenizer}\n`, "no SHA-256 line"],
+    ["short digest", `SHA-256:  afdb6f1a0e45b715d0bb9b11772f032c\nVocab-SHA-256:  ${tokenizer}\n`, "no SHA-256 line"],
+    ["a VERSION from before the tokenizer was hashed", `SHA-256:  ${weights}\n`, "no Vocab-SHA-256 line"],
+    ["two weights lines", `${both}SHA-256:  ${weights}\n`, "more than one SHA-256 line"],
+    ["two tokenizer lines", `${both}Vocab-SHA-256:  ${tokenizer}\n`, "more than one Vocab-SHA-256 line"],
+  ] as const) {
+    // A package of its own, so this VERSION is the installed one.
+    const pkg = fakePackage(version);
+    try {
+      const r = runEmbedScript(null, ["a sentence"], undefined, [], pkg.script);
+      assert(r.status === 3, `${label}: exit ${r.status}, stderr ${r.stderr}`);
+      assert(r.stderr.includes(want) && r.stderr.includes("VERSION"), `${label}: ${r.stderr}`);
+      assert(r.stdout === "", `${label}: wrote a reply before refusing`);
+    } finally {
+      rmSync(pkg.root, { recursive: true, force: true });
+    }
+  }
+  // And the control: the same fake package with a VERSION that records both
+  // hashes is not refused, so the cases above fail for the VERSION and not for
+  // the copy. Where numpy and onnxruntime are missing the script fails later and
+  // differently, which is not exit 3.
+  const ok = fakePackage(both);
+  try {
+    const r = runEmbedScript(null, ["a sentence"], undefined, [], ok.script);
+    assert(r.status !== 3 && !r.stderr.includes("SHA-256"), `a good VERSION was refused: ${r.stderr}`);
+  } finally {
+    rmSync(ok.root, { recursive: true, force: true });
+  }
+});
+
+test("config", "a tokenizer that does not match VERSION exits 3 in every mode, naming both hashes", () => {
+  const dir = minilmDirWith({ tokenizer: NOT_THE_TOKENIZER });
+  try {
+    const want = recordedHashes().tokenizer;
+    const got = sha256Hex(NOT_THE_TOKENIZER);
+    for (const [label, args, input] of [
+      ["one-shot", ["a sentence"], undefined],
+      ["--json -", ["--json", "-"], '["a sentence"]'],
+      ["--serve", ["--serve"], '["a sentence"]\n'],
+    ] as const) {
+      const r = runEmbedScript(dir, args, input);
+      assert(r.status === 3, `${label}: exit ${r.status}, stderr ${r.stderr}`);
+      assert(r.stdout === "", `${label}: wrote a reply before refusing: ${r.stdout}`);
+      const lines = r.stderr.trim().split("\n");
+      assert(lines.length === 1, `${label}: expected one stderr line, got ${lines.length}: ${r.stderr}`);
+      assert(
+        lines[0]!.includes("tokenizer.json") && lines[0]!.includes(got) && lines[0]!.includes(want),
+        `${label}: the line must name the tokenizer and both hashes: ${lines[0]}`,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("config", "a directory CHAMBER_MINILM_DIR names cannot vouch for itself with a VERSION of its own", () => {
+  // Weights and tokenizer that are not the shipped ones, and a VERSION in the
+  // same directory that records exactly what they hash to. Before this rule that
+  // directory passed its own check.
+  const own = `SHA-256:  ${sha256Hex(NOT_THE_WEIGHTS)}\nVocab-SHA-256:  ${sha256Hex(NOT_THE_TOKENIZER)}\n`;
+  const recorded = recordedHashes();
+  for (const [label, opts, shipped] of [
+    ["weights", { weights: NOT_THE_WEIGHTS, ownVersion: own }, recorded.weights],
+    ["tokenizer", { tokenizer: NOT_THE_TOKENIZER, ownVersion: own }, recorded.tokenizer],
+  ] as const) {
+    const dir = minilmDirWith(opts);
+    try {
+      const r = runEmbedScript(dir, ["a sentence"]);
+      assert(r.status === 3, `${label}: the directory vouched for itself (exit ${r.status}): ${r.stderr}`);
+      assert(r.stderr.includes(shipped), `${label}: the refusal does not name the shipped hash: ${r.stderr}`);
+      assert(!r.stderr.includes(dir + "/VERSION"), `${label}: the directory's own VERSION was read: ${r.stderr}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("config", "models/minilm/VERSION records both hashes, and its original SHA-256 line is still the only one the original pattern reads", () => {
+  const real = readFileSync(join(REAL_MODEL_DIR, "VERSION"), "utf8");
+  // The pattern the script used before the tokenizer was hashed: a reader that
+  // only knows it must still find the weights' hash, and only that.
+  const original = [...real.matchAll(/^SHA-256:\s*([0-9a-fA-F]{64})\s*$/gm)];
+  const weightsHash = sha256Hex(readFileSync(join(REAL_MODEL_DIR, "model_quantized.onnx")));
+  assert(original.length === 1 && original[0]![1] === weightsHash, `the original pattern reads ${JSON.stringify(original.map((m) => m[1]))}`);
+  const tokenizerHash = sha256Hex(readFileSync(join(REAL_MODEL_DIR, "tokenizer.json")));
+  assert(recordedHashes().tokenizer === tokenizerHash, "VERSION's Vocab-SHA-256 is not the hash of models/minilm/tokenizer.json");
+});
+
+test("config", "the real model directory passes the weights check", () => {
+  // The shipped files, reached through CHAMBER_MINILM_DIR: the check lets them
+  // through. Where an embedder runs here it must also answer; where numpy or
+  // onnxruntime is missing the script fails later and differently, which is not exit 3.
+  const dir = minilmDirWith({});
+  try {
+    const r = runEmbedScript(dir, ["a sentence"]);
+    assert(r.status !== 3 && !r.stderr.includes("SHA-256"), `refused the real weights: ${r.stderr}`);
+    if (minilmAvailable()) {
+      assert(r.status === 0, `exit ${r.status}: ${r.stderr}`);
+      assert((JSON.parse(r.stdout) as number[]).length === 384, "expected a 384-dimension vector");
+    }
+    const plain = spawnSync(embedPython(), [EMBED_SCRIPT, "a sentence"], { encoding: "utf8", timeout: 120_000 });
+    assert(plain.status !== 3, `the default model directory was refused: ${plain.stderr}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("config", "refused MiniLM weights make every embed path throw, in auto mode as well as with minilm preferred, and never write hash vectors", () => {
+  const dir = tamperedWeights().dir;
+  const saved = process.env.CHAMBER_MINILM_DIR;
+  const savedKind = process.env.CHAMBER_EMBEDDER;
+  const savedWrite = process.stderr.write;
+  process.env.CHAMBER_MINILM_DIR = dir;
+  delete process.env.CHAMBER_EMBEDDER;
+  // Anything the embedder announces on the way is captured, so the test can
+  // check that a refusal is not dressed up as a downgrade.
+  let warned = "";
+  process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+    warned += String(chunk);
+    return true;
+  }) as typeof process.stderr.write;
+  resetMinilmProbe();
+  try {
+    const refusal = (label: string, run: () => unknown): void => {
+      let thrown: unknown;
+      try {
+        run();
+      } catch (e) {
+        thrown = e;
+      }
+      const said = thrown instanceof Error ? thrown.message : String(thrown);
+      assert(thrown instanceof MinilmIntegrityError, `${label}: expected the weights refusal, got: ${said}`);
+      assert(said.includes("embed_minilm failed (3)") && said.includes("SHA-256"), `${label}: the refusal does not say why: ${said}`);
+    };
+    // "auto" is what ingest (through its batch call) and commit_belief use, and
+    // what search and upsertDocument use for one text. The probe runs on the
+    // first call and is cached for the second, and both must refuse.
+    refusal("embedLocalBatch auto", () => embedLocalBatch(["a sentence"], "auto"));
+    refusal("embedLocalBatch auto, probe cached", () => embedLocalBatch(["a sentence"], "auto"));
+    refusal("embedLocal auto", () => embedLocal("a sentence", "auto"));
+    refusal("embedLocalBatch minilm", () => embedLocalBatch(["a sentence"], "minilm"));
+    refusal("embedLocal minilm", () => embedLocal("a sentence", "minilm"));
+    process.env.CHAMBER_EMBEDDER = "minilm";
+    resetMinilmProbe();
+    refusal("CHAMBER_EMBEDDER=minilm", () => embedLocalBatch(["a sentence"], "auto"));
+    delete process.env.CHAMBER_EMBEDDER;
+    assert(!warned.includes("hash vectors"), `a refusal was announced as a downgrade to hash vectors: ${warned}`);
+
+    // Choosing hash on purpose is the operator's decision and still works.
+    const chosen = embedLocalBatch(["a sentence"], "hash");
+    assert(chosen[0]?.kind === "hash", "an explicit hash request was refused");
+  } finally {
+    process.stderr.write = savedWrite;
+    if (saved === undefined) delete process.env.CHAMBER_MINILM_DIR;
+    else process.env.CHAMBER_MINILM_DIR = saved;
+    if (savedKind === undefined) delete process.env.CHAMBER_EMBEDDER;
+    else process.env.CHAMBER_EMBEDDER = savedKind;
+    resetMinilmProbe();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("config", "weights swapped after the probe passed still throw from embedLocal auto instead of degrading", () => {
+  const good = minilmDirWith({});
+  const bad = tamperedWeights().dir;
+  const saved = process.env.CHAMBER_MINILM_DIR;
+  const savedKind = process.env.CHAMBER_EMBEDDER;
+  process.env.CHAMBER_MINILM_DIR = good;
+  delete process.env.CHAMBER_EMBEDDER;
+  resetMinilmProbe();
+  try {
+    if (!minilmAvailable()) {
+      // No numpy or onnxruntime here: there is no passing probe to outlast.
+      assert(true, "no runnable embedder on this machine");
+      return;
+    }
+    process.env.CHAMBER_MINILM_DIR = bad;
+    let thrown: unknown;
+    try {
+      embedLocal("a sentence", "auto");
+    } catch (e) {
+      thrown = e;
+    }
+    assert(
+      thrown instanceof MinilmIntegrityError,
+      `embedLocal auto did not throw the refusal: ${thrown instanceof Error ? thrown.message : String(thrown)}`,
+    );
+  } finally {
+    if (saved === undefined) delete process.env.CHAMBER_MINILM_DIR;
+    else process.env.CHAMBER_MINILM_DIR = saved;
+    if (savedKind !== undefined) process.env.CHAMBER_EMBEDDER = savedKind;
+    resetMinilmProbe();
+    rmSync(good, { recursive: true, force: true });
+    rmSync(bad, { recursive: true, force: true });
+  }
+});
+
+test("config", "an ingest with refused MiniLM weights stops, writes no hash vectors, and a search stops too", () => {
+  const dir = tamperedWeights().dir;
+  const notes = mkdtempSync(join(tmpdir(), "chamber-refused-notes-"));
+  writeFileSync(join(notes, "a.md"), "# Alpha\n\nA passage about refund windows.\n");
+  const db = freshDb();
+  const saved = process.env.CHAMBER_MINILM_DIR;
+  const savedKind = process.env.CHAMBER_EMBEDDER;
+  process.env.CHAMBER_MINILM_DIR = dir;
+  delete process.env.CHAMBER_EMBEDDER;
+  resetMinilmProbe();
+  try {
+    let ingested = "";
+    try {
+      ingestDirectory(db, notes);
+    } catch (e) {
+      ingested = e instanceof Error ? e.message : String(e);
+    }
+    assert(ingested.includes("embed_minilm failed (3)"), `the ingest did not stop on the refusal: "${ingested}"`);
+    assert(count(db, `SELECT COUNT(*) AS c FROM vector_embedding`) === 0, "the ingest wrote vectors for a refused model");
+    let asked = "";
+    try {
+      searchVector(db, "refund windows");
+    } catch (e) {
+      asked = e instanceof Error ? e.message : String(e);
+    }
+    assert(asked.includes("embed_minilm failed (3)"), `a search embedded its query with something else: "${asked}"`);
+  } finally {
+    if (saved === undefined) delete process.env.CHAMBER_MINILM_DIR;
+    else process.env.CHAMBER_MINILM_DIR = saved;
+    if (savedKind !== undefined) process.env.CHAMBER_EMBEDDER = savedKind;
+    resetMinilmProbe();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(notes, { recursive: true, force: true });
+  }
+});
+
+test("gates", "refused MiniLM weights soften the debt check inside the commit's transaction and do not park the commit", () => {
+  // The paraphrase check embeds under BEGIN IMMEDIATE (FM-6: gate check and
+  // write are one transaction) and catches the embedder's throw right there.
+  // The refusal now throws where it used to return hash vectors, and it must
+  // land in that catch: the check is recorded as not run, the commit goes on.
+  const dir = tamperedWeights().dir;
+  const db = freshDb();
+  const indebted = "The refund policy allows returns within 30 days.";
+  insertDebt(db, claimHash("belief", indebted), indebted);
+  const saved = process.env.CHAMBER_MINILM_DIR;
+  const savedKind = process.env.CHAMBER_EMBEDDER;
+  process.env.CHAMBER_MINILM_DIR = dir;
+  delete process.env.CHAMBER_EMBEDDER;
+  resetMinilmProbe();
+  try {
+    // The commit now says why on stderr; keep that out of the suite's output.
+    const { value: r } = captureStderr(() =>
+      commitBelief(db, {
+        type: "belief",
+        text: "The office in Dubai opens at nine on weekdays.",
+        sources: [],
+        authorFamily: "test",
+        path: "deep",
+      }),
+    );
+    assert(r.ok, `a refused embedder parked the commit: ${JSON.stringify(r)}`);
+    assert(r.ok && r.paraphraseCheck === "skipped", `the caller cannot see the check did not run: ${JSON.stringify(r)}`);
+    const degraded = count(db, `SELECT COUNT(*) AS c FROM audit_event WHERE action = 'debt:degraded'`);
+    assert(degraded >= 1, "the check that did not run left no durable record");
+  } finally {
+    if (saved === undefined) delete process.env.CHAMBER_MINILM_DIR;
+    else process.env.CHAMBER_MINILM_DIR = saved;
+    if (savedKind !== undefined) process.env.CHAMBER_EMBEDDER = savedKind;
+    resetMinilmProbe();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("gates", "refused MiniLM weights are named in the debt:degraded record and on stderr, once per message", () => {
+  // The commit goes through (FM-6), so this record and this line are the only
+  // places an operator can learn that the paraphrase gate is off because the
+  // weights changed, and not because python is missing.
+  const dir = tamperedWeights().dir;
+  const db = freshDb();
+  const indebted = "The refund policy allows returns within 30 days.";
+  insertDebt(db, claimHash("belief", indebted), indebted);
+  const savedDir = process.env.CHAMBER_MINILM_DIR;
+  const savedKind = process.env.CHAMBER_EMBEDDER;
+  const savedPython = process.env.CHAMBER_PYTHON;
+  const commit = (text: string): ReturnType<typeof commitBelief> =>
+    commitBelief(db, { type: "belief", text, sources: [], authorFamily: "test", path: "deep" });
+  const reasons = (): string[] =>
+    (
+      db
+        .prepare(`SELECT detail_json FROM audit_event WHERE action = 'debt:degraded' ORDER BY seq`)
+        .all() as { detail_json: string | null }[]
+    ).map((row) => (JSON.parse(row.detail_json ?? "{}") as { reason?: string }).reason ?? "");
+  process.env.CHAMBER_MINILM_DIR = dir;
+  delete process.env.CHAMBER_EMBEDDER;
+  resetMinilmProbe();
+  try {
+    const first = captureStderr(() => commit("The office in Dubai opens at nine on weekdays."));
+    assert(first.value.ok && first.value.paraphraseCheck === "skipped", `the commit was parked or hid the skip: ${JSON.stringify(first.value)}`);
+    assert(
+      first.stderr.includes("MiniLM weights were refused") && first.stderr.includes("SHA-256"),
+      `the commit said nothing about the weights on stderr:\n${first.stderr}`,
+    );
+    const one = reasons();
+    assert(one.length === 1, `expected one debt:degraded record, found ${one.length}`);
+    assert(
+      one[0]!.includes("MinilmIntegrityError") && one[0]!.includes("SHA-256"),
+      `the record does not name the refusal: "${one[0]}"`,
+    );
+    assert(!one[0]!.includes("embedder unavailable"), `the record blames a missing embedder: "${one[0]}"`);
+
+    // The same refusal on the next commit is recorded again and not announced again.
+    const second = captureStderr(() => commit("The Abu Dhabi office closes at five on Fridays."));
+    assert(second.value.ok, `the second commit was parked: ${JSON.stringify(second.value)}`);
+    assert(!second.stderr.includes("MiniLM weights were refused"), `the same refusal was announced twice:\n${second.stderr}`);
+    const two = reasons();
+    assert(two.length === 2 && two[1] === one[0], `the second record differs: ${JSON.stringify(two)}`);
+
+    // Control: a failure that is not the weights keeps the old reason and says nothing about weights.
+    delete process.env.CHAMBER_MINILM_DIR;
+    process.env.CHAMBER_PYTHON = "/nonexistent/python-that-is-not-here";
+    resetMinilmProbe();
+    const third = captureStderr(() => commit("The Sharjah office opens at ten on Saturdays."));
+    assert(third.value.ok, `the third commit was parked: ${JSON.stringify(third.value)}`);
+    const three = reasons();
+    assert(
+      three.length === 3 && three[2] === "embedder unavailable or non-semantic; paraphrase check did not run",
+      `a missing python was recorded as: ${JSON.stringify(three[2])}`,
+    );
+    assert(!third.stderr.includes("MiniLM weights were refused"), `a missing python was reported as refused weights:\n${third.stderr}`);
+  } finally {
+    if (savedDir === undefined) delete process.env.CHAMBER_MINILM_DIR;
+    else process.env.CHAMBER_MINILM_DIR = savedDir;
+    if (savedKind !== undefined) process.env.CHAMBER_EMBEDDER = savedKind;
+    if (savedPython === undefined) delete process.env.CHAMBER_PYTHON;
+    else process.env.CHAMBER_PYTHON = savedPython;
+    resetMinilmProbe();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("config", "the integrity refusal keeps the hash VERSION records, however long the model path is", () => {
+  const t = tamperedWeights();
+  const short = t.dir;
+  // The refusal is one line with two absolute paths in it, and the hash that
+  // matters is last. The 08:30 job's own path already put it past 300 characters.
+  const dir = `${short}-${"x".repeat(150)}`;
+  renameSync(short, dir);
+  const savedDir = process.env.CHAMBER_MINILM_DIR;
+  const savedKind = process.env.CHAMBER_EMBEDDER;
+  process.env.CHAMBER_MINILM_DIR = dir;
+  delete process.env.CHAMBER_EMBEDDER;
+  resetMinilmProbe();
+  try {
+    let probed = "";
+    try {
+      minilmAvailable();
+    } catch (e) {
+      probed = e instanceof Error ? e.message : String(e);
+    }
+    assert(probed.includes("embed_minilm failed (3)"), `the probe did not refuse: "${probed}"`);
+    assert(probed.includes(t.expected), `the probe's message was cut before the hash VERSION records: "${probed}"`);
+    let embedded = "";
+    try {
+      embedMinilm("x");
+    } catch (e) {
+      embedded = e instanceof Error ? e.message : String(e);
+    }
+    assert(embedded.includes(t.expected), `the embed's message was cut before the hash VERSION records: "${embedded}"`);
+    // minilmAvailable() remembers a refusal and says when it stops remembering:
+    // not at a restart. The embed above remembers nothing, so it must not say it does.
+    assert(
+      probed.includes("remembers this refusal only until the weights, the tokenizer or VERSION change"),
+      `the probe's message does not say when it asks again: "${probed}"`,
+    );
+    assert(!probed.includes("restart"), `the probe's message still tells the owner to restart: "${probed}"`);
+    assert(!embedded.includes("remembers") && !embedded.includes("restart"), `an embed that caches nothing claims it does: "${embedded}"`);
+  } finally {
+    if (savedDir === undefined) delete process.env.CHAMBER_MINILM_DIR;
+    else process.env.CHAMBER_MINILM_DIR = savedDir;
+    if (savedKind !== undefined) process.env.CHAMBER_EMBEDDER = savedKind;
+    resetMinilmProbe();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("config", "chamber-jobs.service keeps the hardening chamber.service has, and the jobs path cannot reach a sandbox", () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const unit = readFileSync(join(root, "deploy", "systemd", "chamber-jobs.service"), "utf8");
+  const have = new Set(unit.split("\n").map((l) => l.trim()));
+  for (const want of [
+    "NoNewPrivileges=true",
+    "CapabilityBoundingSet=",
+    "AmbientCapabilities=",
+    "LockPersonality=true",
+    "RestrictRealtime=true",
+    "SystemCallFilter=@system-service",
+    "SystemCallErrorNumber=EPERM",
+  ]) {
+    assert(have.has(want), `chamber-jobs.service lacks ${want}`);
+  }
+
+  // SystemCallFilter=@system-service would stop bubblewrap (it needs unshare
+  // and mount), so it is only safe on this unit while `chamber jobs run` cannot
+  // reach the sandbox or start any child process. Walk the imports of the job
+  // queue, the module `jobs run` calls, and fail if that stops being true: the
+  // answer is then to revisit the filter, not to delete this test.
+  const seen = new Set<string>();
+  const stack = [join(root, "src", "job_queue.ts")];
+  while (stack.length > 0) {
+    const file = stack.pop()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const text = readFileSync(file, "utf8");
+    for (const m of text.matchAll(/(?:from\s+|import\s*\(\s*|import\s+)["'](\.[^"']+\.ts)["']/g)) {
+      stack.push(resolve(dirname(file), m[1]!));
+    }
+  }
+  const reached = [...seen].map((f) => relative(root, f)).sort();
+  for (const forbidden of ["src/sandbox.ts", "src/tools.ts", "src/mcp_bridge.ts"]) {
+    assert(!reached.includes(forbidden), `chamber jobs run now reaches ${forbidden}: ${reached.join(", ")}`);
+  }
+  // worker_threads is checked too: turn_pool.ts starts workers, and a worker
+  // is a thread the filter has to let through, not a process, but it is the
+  // other way a job path grows beyond a single plain thread.
+  for (const f of reached) {
+    const src = readFileSync(join(root, f), "utf8");
+    for (const mod of ["node:child_process", "node:worker_threads"]) {
+      assert(!src.includes(mod), `${f} imports ${mod} and is reachable from chamber jobs run`);
+    }
+  }
+});
+
+// ─── pin hardening: git environment, timeouts, URLs, atomic write ───────────
+
+/**
+ * A `git` that goes first on PATH, records how it was called (the prompt
+ * setting, the six variables that redirect git, and its arguments) and runs the
+ * real git. With SHIM_HANG=fetch it hangs on `fetch` instead, and with
+ * SHIM_FAIL=fetch it fails `fetch` with a message that quotes a URL carrying
+ * the userinfo in SHIM_USERINFO, the way git's own errors do.
+ */
+function gitShim(root: string): { dir: string; log: string; real: string } {
+  const dir = join(root, "shim");
+  mkdirSync(dir, { recursive: true });
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const log = join(root, "git-calls.log");
+  writeFileSync(
+    join(dir, "git"),
+    [
+      "#!/bin/sh",
+      'echo "${GIT_TERMINAL_PROMPT-unset}|${GIT_DIR-unset}|${GIT_WORK_TREE-unset}|${GIT_INDEX_FILE-unset}|${GIT_OBJECT_DIRECTORY-unset}|${GIT_ALTERNATE_OBJECT_DIRECTORIES-unset}|${GIT_COMMON_DIR-unset}|$*" >> "$SHIM_LOG"',
+      'if [ "$SHIM_HANG" = fetch ]; then for a in "$@"; do [ "$a" = fetch ] && exec sleep 30; done; fi',
+      `if [ "$SHIM_FAIL" = fetch ]; then for a in "$@"; do [ "$a" = fetch ] && { echo "fatal: unable to access 'https://$SHIM_USERINFO@example.invalid/x.git/': 401" >&2; exit 128; }; done; fi`,
+      'exec "$SHIM_REAL_GIT" "$@"',
+      "",
+    ].join("\n"),
+  );
+  chmodSync(join(dir, "git"), 0o755);
+  return { dir, log, real };
+}
+
+/** Run `fn` with these variables set in this process, then put every one back. */
+function withProcessEnv(vars: Record<string, string>, fn: () => void): void {
+  const saved = new Map<string, string | undefined>();
+  for (const [k, v] of Object.entries(vars)) {
+    saved.set(k, process.env[k]);
+    process.env[k] = v;
+  }
+  try {
+    fn();
+  } finally {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+test("release", "every git call pin makes has prompts off and none of the variables that redirect git", () => {
+  withReleaseFixture((fx) => {
+    const shim = gitShim(fx.root);
+    withProcessEnv(
+      {
+        PATH: `${shim.dir}:${process.env.PATH ?? ""}`,
+        SHIM_LOG: shim.log,
+        SHIM_REAL_GIT: shim.real,
+        GIT_DIR: join(fx.root, "not-a-repo"),
+        GIT_WORK_TREE: join(fx.root, "not-a-tree"),
+        GIT_INDEX_FILE: join(fx.root, "not-an-index"),
+        GIT_OBJECT_DIRECTORY: join(fx.root, "not-objects"),
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: join(fx.root, "not-alternates"),
+        GIT_COMMON_DIR: join(fx.root, "not-a-common-dir"),
+        GIT_TERMINAL_PROMPT: "1",
+      },
+      () => {
+        const r = pinCheckout({ tag: "v1", sourceRoot: fx.source, releaseDir: fx.releaseDir });
+        assert(r.ok, `pin refused with GIT_DIR and friends set: ${JSON.stringify(r)}`);
+      },
+    );
+    const calls = readFileSync(shim.log, "utf8").trim().split("\n");
+    assert(calls.length >= 6, `expected pin's git calls to be logged, got ${calls.length}`);
+    for (const c of calls) {
+      // prompt off, then GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY,
+      // GIT_ALTERNATE_OBJECT_DIRECTORIES and GIT_COMMON_DIR, all unset.
+      assert(c.startsWith("0|unset|unset|unset|unset|unset|unset|"), `a git call inherited the environment: ${c}`);
+    }
+  });
+});
+
+test("release", "a git fetch that hangs is a refusal naming the command, and a first pin cleans up", () => {
+  withReleaseFixture((fx) => {
+    const shim = gitShim(fx.root);
+    const previous = setGitTimeouts({ fetchMs: 400, otherMs: 10_000 });
+    try {
+      withProcessEnv(
+        { PATH: `${shim.dir}:${process.env.PATH ?? ""}`, SHIM_LOG: shim.log, SHIM_REAL_GIT: shim.real, SHIM_HANG: "fetch" },
+        () => {
+          const started = Date.now();
+          const r = pinCheckout({ tag: "v1", sourceRoot: fx.source, releaseDir: fx.releaseDir });
+          assert(!r.ok && r.reason.includes("git fetch timed out after 0.4s"), JSON.stringify(r));
+          assert(Date.now() - started < 10_000, "the timeout did not stop the fetch");
+        },
+      );
+    } finally {
+      setGitTimeouts(previous);
+    }
+    assert(!existsSync(fx.releaseDir), "a first pin that timed out left its clone behind");
+    assert(
+      previous.fetchMs === 120_000 && previous.otherMs === 30_000,
+      `the default timeouts are 120 s for fetch and 30 s for the rest, got ${JSON.stringify(previous)}`,
+    );
+  });
+});
+
+test("release", "a URL in git's own error message has its userinfo redacted in the refusal", () => {
+  withReleaseFixture((fx) => {
+    const shim = gitShim(fx.root);
+    const userinfo = ["bob", "pw"].join(":");
+    withProcessEnv(
+      {
+        PATH: `${shim.dir}:${process.env.PATH ?? ""}`,
+        SHIM_LOG: shim.log,
+        SHIM_REAL_GIT: shim.real,
+        SHIM_FAIL: "fetch",
+        SHIM_USERINFO: userinfo,
+      },
+      () => {
+        const r = pinCheckout({ tag: "v1", sourceRoot: fx.source, releaseDir: fx.releaseDir });
+        assert(!r.ok && r.reason.includes("https://<redacted>@example.invalid/x.git/"), JSON.stringify(r));
+        assert(!r.reason.includes("bob") && !r.reason.includes("pw@"), `the refusal printed the userinfo: ${r.reason}`);
+      },
+    );
+  });
+});
+
+test("release", "an origin URL that starts with a dash is added as a URL, not read as an option", () => {
+  withReleaseFixture((fx) => {
+    fixtureGit(fx.source, ["config", "remote.origin.url", "-not-an-option"]);
+    const r = pinCheckout({ tag: "v1", sourceRoot: fx.source, releaseDir: fx.releaseDir });
+    assert(!r.ok, "a pin from a dash-named origin succeeded");
+    assert(
+      r.reason.startsWith("git fetch:"),
+      `the failure must come from the fetch, not from option parsing in remote add: ${r.reason}`,
+    );
+    assert(!existsSync(fx.releaseDir), "a failed first pin left its clone behind");
+  });
+});
+
+test("release", "an http(s) origin with credentials is refused before anything is created, and never echoed", () => {
+  withReleaseFixture((fx) => {
+    // Assembled here so no literal credential sits in this file.
+    const secret = ["hunter", "2"].join("");
+    for (const url of [
+      `https://alice:${secret}@example.invalid/chamber.git`,
+      `http://alice@example.invalid/chamber.git`,
+      `https://:${secret}@example.invalid/chamber.git`,
+    ]) {
+      fixtureGit(fx.source, ["config", "remote.origin.url", url]);
+      const r = pinCheckout({ tag: "v1", sourceRoot: fx.source, releaseDir: fx.releaseDir });
+      assert(
+        !r.ok && r.reason === "the origin URL carries credentials; use a credential helper instead",
+        `${JSON.stringify(r)}`,
+      );
+      assert(!r.reason.includes(secret) && !r.reason.includes("alice"), "the refusal echoed the URL");
+      assert(!existsSync(dirname(fx.releaseDir)), "a refused pin created a directory");
+    }
+  });
+  for (const [url, refused] of [
+    ["https://example.invalid/chamber.git", false],
+    ["https://@example.invalid/chamber.git", false],
+    ["http://example.invalid:8080/chamber.git", false],
+    ["https://alice@example.invalid/chamber.git", true],
+    ["http://alice:pw@example.invalid/chamber.git", true],
+    ["https://:pw@example.invalid/chamber.git", true],
+    ["ssh://git@example.invalid/chamber.git", false],
+    ["git@example.invalid:org/chamber.git", false],
+    ["user:pw@example.invalid:org/chamber.git", false],
+    ["/srv/git/chamber.git", false],
+    ["-not-an-option", false],
+  ] as const) {
+    assert((originCredentialRefusal(url) !== null) === refused, `${url}: expected ${refused ? "a refusal" : "no refusal"}`);
+  }
+});
+
+test("release", "a URL printed in a message has its userinfo redacted", () => {
+  const table: ReadonlyArray<readonly [string, string]> = [
+    ["fatal: unable to access 'https://u:p@host/x.git/': 401", "fatal: unable to access 'https://<redacted>@host/x.git/': 401"],
+    ["ssh://git@host/x.git", "ssh://<redacted>@host/x.git"],
+    ["https://a:b@c@host/x", "https://<redacted>@host/x"],
+    ["git@host:org/r.git", "git@host:org/r.git"],
+    ["https://host/x.git", "https://host/x.git"],
+    ["nothing to redact", "nothing to redact"],
+  ];
+  for (const [input, want] of table) assert(redactUserinfo(input) === want, `${input} -> ${redactUserinfo(input)}`);
+
+  withReleaseFixture((fx) => {
+    const secret = ["hunter", "2"].join("");
+    const opts = { sourceRoot: fx.source, releaseDir: fx.releaseDir };
+    assert(pinCheckout({ ...opts, tag: "v1" }).ok, "v1 refused");
+    fixtureGit(fx.releaseDir, ["remote", "set-url", "origin", `https://bob:${secret}@example.invalid/other.git`]);
+    const r = pinCheckout({ ...opts, tag: "v2" });
+    assert(!r.ok && r.reason.includes("https://<redacted>@example.invalid/other.git"), JSON.stringify(r));
+    assert(!r.reason.includes(secret) && !r.reason.includes("bob"), `the refusal printed the credentials: ${r.reason}`);
+  });
+});
+
+test("release", "a release directory that cannot be looked at is a refusal, not a crash", () => {
+  withReleaseFixture((fx) => {
+    const file = join(fx.root, "a-file");
+    writeFileSync(file, "not a directory\n");
+    const r = pinCheckout({ tag: "v1", sourceRoot: fx.source, releaseDir: join(file, "release") });
+    assert(!r.ok && r.reason.includes("cannot look at") && r.reason.includes("ENOTDIR"), JSON.stringify(r));
+  });
+});
+
+test("release", "the job plist is replaced atomically with its mode kept, and a failed write leaves no temp file", () => {
+  withReleaseFixture((fx) => {
+    writePlistFile(fx.plistPath, jobPlistXml(BARE_SCRIPT));
+    chmodSync(fx.plistPath, 0o640);
+    const inodeBefore = lstatSync(fx.plistPath).ino;
+    const r = pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: false }).run));
+    assert(r.code === 0, r.err.join("\n"));
+    const after = lstatSync(fx.plistPath);
+    assert(after.ino !== inodeBefore, "the plist was rewritten in place, not replaced by a rename");
+    assert((after.mode & 0o777) === 0o640, `the plist's mode changed to ${(after.mode & 0o777).toString(8)}`);
+    assert(!existsSync(`${fx.plistPath}.tmp-${process.pid}`), "a temp file was left beside the plist");
+    assert(plistForm(fx.plistPath) === "pinned", plistForm(fx.plistPath));
+
+    // A rename that fails: the original is intact and the temp file is gone.
+    const original = readFileSync(fx.plistPath, "utf8");
+    let threw = "";
+    try {
+      writeFileAtomic(fx.plistPath, "replacement\n", () => {
+        throw new Error("rename failed");
+      });
+    } catch (e) {
+      threw = e instanceof Error ? e.message : String(e);
+    }
+    assert(threw === "rename failed", `the failure was swallowed: "${threw}"`);
+    assert(readFileSync(fx.plistPath, "utf8") === original, "a failed write changed the plist");
+    assert(!existsSync(`${fx.plistPath}.tmp-${process.pid}`), "a failed write left its temp file");
+
+    // A symlinked plist keeps its link; the target is what is replaced.
+    const link = join(fx.root, "link.plist");
+    symlinkSync(fx.plistPath, link);
+    writeFileAtomic(link, "through the link\n");
+    assert(lstatSync(link).isSymbolicLink(), "the symlink was replaced by a regular file");
+    assert(readFileSync(fx.plistPath, "utf8") === "through the link\n", "the link's target was not written");
+  });
+});
+
+// ─── pin proves the release runs before it rewrites the job ─────────────────
+
+test("release", "a release whose bin exits non-zero is refused, and the plist and the job are untouched", () => {
+  withReleaseFixture((fx) => {
+    const bare = jobPlistXml(BARE_SCRIPT);
+    writePlistFile(fx.plistPath, bare);
+    const lc = fakeLaunchctl({ loaded: true });
+    const r = pinRelease(pinOpts(fx, "badexit", lc.run));
+    assert(r.code === 1, "a release that exits 1 was pinned");
+    assert(
+      r.err.some(
+        (l) => l.startsWith("chamber pin: the release at badexit did not run: ") && l.includes("exited 1") && l.includes("boom"),
+      ),
+      r.err.join("\n"),
+    );
+    assert(readFileSync(fx.plistPath, "utf8") === bare, "the plist was rewritten for a release that does not run");
+    assert(lc.calls.length === 0, `launchctl was called: ${lc.calls.join(" | ")}`);
+    assert(!existsSync(fx.releaseDir), "a first pin that failed left a release checkout behind");
+  });
+});
+
+test("release", "a release that prints another version is refused, and the plist and the job are untouched", () => {
+  withReleaseFixture((fx) => {
+    const bare = jobPlistXml(BARE_SCRIPT);
+    writePlistFile(fx.plistPath, bare);
+    const lc = fakeLaunchctl({ loaded: true });
+    const r = pinRelease(pinOpts(fx, "wrongver", lc.run));
+    assert(r.code === 1, "a release printing the wrong version was pinned");
+    assert(
+      r.err.some(
+        (l) => l.startsWith("chamber pin: the release at wrongver did not run: ") && l.includes('"9.9.9"') && l.includes('"1.0.4"'),
+      ),
+      r.err.join("\n"),
+    );
+    assert(readFileSync(fx.plistPath, "utf8") === bare, "the plist was rewritten");
+    assert(lc.calls.length === 0, `launchctl was called: ${lc.calls.join(" | ")}`);
+    assert(!existsSync(fx.releaseDir), "a first pin that failed left a release checkout behind");
+  });
+});
+
+test("release", "the release is run even when no job is installed", () => {
+  withReleaseFixture((fx) => {
+    const bad = pinRelease(pinOpts(fx, "badexit", fakeLaunchctl({ loaded: false }).run));
+    assert(bad.code === 1 && bad.err.some((l) => l.includes("did not run")), bad.err.join("\n"));
+    assert(!existsSync(fx.plistPath), "pin created a plist");
+    const good = pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: false }).run));
+    assert(good.code === 0, good.err.join("\n"));
+    assert(good.out.some((l) => l.includes("the release runs")), good.out.join("\n"));
+  });
+});
+
+// ─── a pin tries the release in a throwaway clone and moves nothing until it passes ─────
+
+/**
+ * Add a tag whose bin, while it runs `--version`, writes a marker file with two
+ * facts: which commit the live release checkout (`fx.releaseDir`) is on at that
+ * moment (empty when it has none yet), and the directory the bin itself runs
+ * from. Then it behaves as `how` says: prints its version ("pass"), exits 1
+ * ("fail"), or waits 8 s before printing ("slow"). Returns the marker's path.
+ */
+function addWatchTag(fx: ReleaseFixture, name: string, how: "pass" | "fail" | "slow"): string {
+  const marker = join(fx.root, `${name}.marker.json`);
+  const ending =
+    how === "pass"
+      ? 'console.log("1.0.5");'
+      : how === "fail"
+        ? "process.exit(1);"
+        : 'setTimeout(() => console.log("1.0.5"), 8000);';
+  const body = [
+    'const { spawnSync } = require("node:child_process");',
+    'const fs = require("node:fs");',
+    `const head = spawnSync("git", ["-C", ${JSON.stringify(fx.releaseDir)}, "rev-parse", "--verify", "--quiet", "HEAD"], { encoding: "utf8" }).stdout.trim();`,
+    `fs.writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ head, ranFrom: __dirname }));`,
+    ending,
+    "",
+  ].join("\n");
+  const sha = fixtureCommit(fx.origin, { ...releaseTree(name, "1.0.5", body), "README.md": `${name}\n` }, name, fx.v2);
+  fixtureGit(fx.origin, ["tag", name, sha]);
+  return marker;
+}
+
+function readMarker(path: string): { head: string; ranFrom: string } {
+  return JSON.parse(readFileSync(path, "utf8")) as { head: string; ranFrom: string };
+}
+
+test("release", "a pin whose release does not run never moves the live checkout, so a pinned job keeps running the old release", () => {
+  withReleaseFixture((fx) => {
+    writePlistFile(fx.plistPath, jobPlistXml(BARE_SCRIPT));
+    const first = pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: true }).run));
+    assert(first.code === 0, first.err.join("\n"));
+    assert(plistForm(fx.plistPath) === "pinned", "the first pin did not leave the job in the pinned form");
+    const pinned = readFileSync(fx.plistPath, "utf8");
+    const marker = addWatchTag(fx, "watchfail", "fail");
+    const work = join(fx.root, "work");
+
+    // The job is now in the form every later pin starts from, and its command
+    // is the release checkout's bin/chamber.js: moving the checkout moves the job.
+    const lc = fakeLaunchctl({ loaded: true });
+    const second = pinRelease({ ...pinOpts(fx, "watchfail", lc.run), workDir: work });
+    assert(second.code === 1, "a release that exits 1 was pinned");
+    assert(
+      second.err.some((l) => l.startsWith("chamber pin: the release at watchfail did not run: ") && l.includes("exited 1")),
+      second.err.join("\n"),
+    );
+    assert(
+      second.err.some((l) => l.includes(`${fx.releaseDir} was not moved: it is still at ${fx.v1.slice(0, 12)}`)),
+      second.err.join("\n"),
+    );
+
+    // What the release saw while it ran: the live checkout still on v1, and
+    // itself running somewhere else. Reading HEAD afterwards cannot tell "never
+    // moved" from "moved, then moved back".
+    const seen = readMarker(marker);
+    assert(seen.head === fx.v1, `the live checkout was on "${seen.head.slice(0, 12)}", not v1, while the release was being tried`);
+    assert(seen.ranFrom !== join(fx.releaseDir, "bin"), "the release was tried inside the live checkout");
+    assert(seen.ranFrom.startsWith(work), `the release ran from ${seen.ranFrom}, not under the scratch directory ${work}`);
+    assert(readdirSync(work).length === 0, `the throwaway clone was left behind: ${readdirSync(work).join(", ")}`);
+
+    assert(headOf(fx.releaseDir) === fx.v1, "the checkout is not on v1");
+    assert(isDetachedHead(fx.releaseDir), "the checkout is attached to a branch");
+    assert(readFileSync(join(fx.releaseDir, "README.md"), "utf8") === "one\n", "the working tree is not v1's");
+    assert(readFileSync(fx.plistPath, "utf8") === pinned, "the plist was rewritten");
+    assert(lc.calls.length === 0, `launchctl was called: ${lc.calls.join(" | ")}`);
+
+    // What the pinned job runs tomorrow: the same shell and command, against the checkout.
+    const job = spawnSync("/bin/sh", ["-lc", 'node "$1" --version', "sh", join(fx.releaseDir, "bin", "chamber.js")], {
+      encoding: "utf8",
+      env: loginEnv(fx),
+    });
+    assert(job.status === 0 && job.stdout.trim() === "1.0.1", `the pinned job no longer runs v1: ${job.status} ${job.stdout} ${job.stderr}`);
+  });
+});
+
+test("release", "a release that runs is tried in a throwaway clone first, and only then does the checkout move", () => {
+  withReleaseFixture((fx) => {
+    assert(pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: false }).run)).code === 0, "the first pin failed");
+    const marker = addWatchTag(fx, "watchok", "pass");
+    const work = join(fx.root, "work");
+    const r = pinRelease({ ...pinOpts(fx, "watchok", fakeLaunchctl({ loaded: false }).run), workDir: work });
+    assert(r.code === 0, r.err.join("\n"));
+    const seen = readMarker(marker);
+    assert(seen.head === fx.v1, `the checkout had already moved to "${seen.head.slice(0, 12)}" when the release was tried`);
+    assert(seen.ranFrom.startsWith(work), `the release ran from ${seen.ranFrom}, not under the scratch directory ${work}`);
+    assert(readdirSync(work).length === 0, `the throwaway clone was left behind: ${readdirSync(work).join(", ")}`);
+    assert(
+      headOf(fx.releaseDir) === fixtureGit(fx.origin, ["rev-parse", "watchok^{commit}"]),
+      "the checkout did not move to the tag after the release passed",
+    );
+    assert(r.out.some((l) => l.includes("the release runs") && l.includes("printed 1.0.5")), r.out.join("\n"));
+  });
+});
+
+test("release", "a first pin whose release does not run leaves no checkout behind", () => {
+  withReleaseFixture((fx) => {
+    const marker = addWatchTag(fx, "watchfail", "fail");
+    const r = pinRelease({ ...pinOpts(fx, "watchfail", fakeLaunchctl({ loaded: false }).run), workDir: join(fx.root, "work") });
+    assert(r.code === 1 && r.err.some((l) => l.includes("did not run")), r.err.join("\n"));
+    assert(
+      r.err.some((l) => l.includes(`no release checkout was left at ${fx.releaseDir}`)),
+      r.err.join("\n"),
+    );
+    assert(readMarker(marker).head === "", "the new checkout was already on a commit while the release was tried");
+    assert(!existsSync(fx.releaseDir), "a failed first pin left a release checkout");
+  });
+});
+
+test("release", "a release that does not finish in time is refused, and the live checkout is not moved", () => {
+  withReleaseFixture((fx) => {
+    assert(pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: false }).run)).code === 0, "the first pin failed");
+    addWatchTag(fx, "watchslow", "slow");
+    const work = join(fx.root, "work");
+    const r = pinRelease({ ...pinOpts(fx, "watchslow", fakeLaunchctl({ loaded: false }).run), workDir: work, proofTimeoutMs: 1500 });
+    assert(r.code === 1, "a release that did not finish was pinned");
+    assert(r.err.some((l) => l.includes("did not finish in 1.5s")), r.err.join("\n"));
+    assert(headOf(fx.releaseDir) === fx.v1, "the checkout moved while the release was being tried");
+    assert(readdirSync(work).length === 0, `the throwaway clone was left behind: ${readdirSync(work).join(", ")}`);
+  });
+});
+
+test("release", "a pin killed while it tries the release leaves the live checkout on the release it was on", async () => {
+  const fx = releaseFixture();
+  try {
+    assert(pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: false }).run)).code === 0, "the first pin failed");
+    const marker = addWatchTag(fx, "watchslow", "slow");
+    const work = join(fx.root, "work");
+    // pinRelease in a process of its own, so that it can be interrupted the way
+    // an owner interrupts a pin that has gone quiet.
+    const driver = join(fx.root, "driver.mts");
+    writeFileSync(
+      driver,
+      [
+        `import { pinRelease } from ${JSON.stringify(new URL("../src/release_pin.ts", import.meta.url).href)};`,
+        "const [tag, sourceRoot, releaseDir, plistPath, workDir, home] = process.argv.slice(2);",
+        "const r = pinRelease({",
+        "  tag, sourceRoot, releaseDir, plistPath, workDir,",
+        '  launchctl: () => ({ status: 1, stdout: "", stderr: "" }),',
+        "  env: { ...process.env, HOME: home },",
+        "});",
+        "console.log(JSON.stringify(r));",
+        "",
+      ].join("\n"),
+    );
+    const child = spawn(
+      process.execPath,
+      ["--experimental-strip-types", driver, "watchslow", fx.source, fx.releaseDir, fx.plistPath, work, loginEnv(fx).HOME ?? ""],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let childErr = "";
+    child.stderr.on("data", (d: Buffer) => {
+      childErr += d.toString();
+    });
+    const exited = new Promise<NodeJS.Signals | null>((resolve) => {
+      child.on("exit", (_code, signal) => resolve(signal));
+    });
+    // The release writes the marker when it starts; it then waits 8 s.
+    const deadline = Date.now() + 30_000;
+    while (!existsSync(marker) && Date.now() < deadline) await new Promise<void>((r) => setTimeout(r, 50));
+    assert(existsSync(marker), `the release never started: ${childErr}`);
+    child.kill("SIGINT");
+    const signal = await exited;
+    assert(signal === "SIGINT", `the pin was not stopped by the signal: ${String(signal)} ${childErr}`);
+
+    assert(headOf(fx.releaseDir) === fx.v1, "the checkout moved before the release had passed");
+    assert(isDetachedHead(fx.releaseDir), "the checkout is attached to a branch");
+    assert(fixtureGit(fx.releaseDir, ["status", "--porcelain", "--untracked-files=no"]) === "", "the checkout has tracked changes");
+    assert(readFileSync(join(fx.releaseDir, "README.md"), "utf8") === "one\n", "the working tree is not v1's");
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("release", "a checkout on a branch stays on that branch when the release does not run", () => {
+  withReleaseFixture((fx) => {
+    assert(pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: false }).run)).code === 0, "the first pin failed");
+    fixtureGit(fx.releaseDir, ["checkout", "--quiet", "-b", "keep"]);
+    const r = pinRelease(pinOpts(fx, "wrongver", fakeLaunchctl({ loaded: false }).run));
+    assert(r.code === 1 && r.err.some((l) => l.includes("did not run")), r.err.join("\n"));
+    assert(headOf(fx.releaseDir) === fx.v1, "the checkout is not on v1");
+    assert(
+      fixtureGit(fx.releaseDir, ["symbolic-ref", "HEAD"]) === "refs/heads/keep",
+      "the checkout is no longer on the branch it was on",
+    );
+  });
+});
+
+test("release", "a checkout with tracked changes is refused, and the repair SCHEDULING prints clears them", () => {
+  withReleaseFixture((fx) => {
+    assert(pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: false }).run)).code === 0, "the first pin failed");
+    // What an interrupted `git checkout` can leave: tracked files that are not the tag's.
+    writeFileSync(join(fx.releaseDir, "README.md"), "half of another release\n");
+    const refused = pinRelease(pinOpts(fx, "v2", fakeLaunchctl({ loaded: false }).run));
+    assert(refused.code === 1 && refused.err.some((l) => l.includes("has tracked changes")), refused.err.join("\n"));
+
+    const sched = readFileSync(fileURLToPath(new URL("../deploy/SCHEDULING.md", import.meta.url)), "utf8").replace(/\s+/g, " ");
+    const printed = "git -C ~/.local/share/chamber-release checkout --force --detach <tag>";
+    assert(sched.includes(printed), "deploy/SCHEDULING.md does not print the repair command");
+    // The command as printed, with this fixture's directory and a tag it has.
+    const argv = printed.replace("~/.local/share/chamber-release", fx.releaseDir).replace("<tag>", "v1").split(" ").slice(1);
+    const fixed = spawnSync("git", argv, { encoding: "utf8" });
+    assert(fixed.status === 0, `the printed repair failed: ${fixed.stderr}`);
+    const again = pinRelease(pinOpts(fx, "v2", fakeLaunchctl({ loaded: false }).run));
+    assert(again.code === 0, `pin still refuses after the repair:\n${again.err.join("\n")}`);
+    assert(headOf(fx.releaseDir) === fx.v2, "the checkout is not on v2");
+  });
+});
+
+test("release", "the run proof goes through a login shell: a node only the profile can find is found", () => {
+  withReleaseFixture((fx) => {
+    // The shell starts with no node on PATH. The profile adds a directory that
+    // holds a link to this process's node, which is all /bin/sh -lc has to go on.
+    const home = join(fx.root, "profile-home");
+    const nodeDir = join(home, "node-bin");
+    mkdirSync(nodeDir, { recursive: true });
+    symlinkSync(process.execPath, join(nodeDir, "node"));
+    writeFileSync(join(home, ".profile"), `PATH="${nodeDir}:$PATH"\nexport PATH\n`);
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, PATH: "/nonexistent" };
+    // The fixture is only worth something if a plain `sh -c` cannot find node.
+    const plain = spawnSync("/bin/sh", ["-c", "command -v node"], { encoding: "utf8", env });
+    assert(plain.status !== 0, `node is visible without the profile (${plain.stdout.trim()}), so this cannot tell -c from -lc`);
+    const r = pinRelease({ ...pinOpts(fx, "v1", fakeLaunchctl({ loaded: false }).run), env });
+    assert(r.code === 0, r.err.join("\n"));
+    assert(r.out.some((l) => l.includes("the release runs")), r.out.join("\n"));
+  });
+});
+
+test("release", "a login profile that prints does not make a release that runs look like one that does not", () => {
+  withReleaseFixture((fx) => {
+    // Its own HOME: pinOpts writes the plain login profile into fx.root/home.
+    const home = join(fx.root, "banner-home");
+    mkdirSync(home, { recursive: true });
+    writeFileSync(
+      join(home, ".profile"),
+      `PATH="${dirname(process.execPath)}:$PATH"\nexport PATH\necho "welcome back"\n`,
+    );
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home };
+    const r = pinRelease({ ...pinOpts(fx, "v1", fakeLaunchctl({ loaded: false }).run), env });
+    assert(r.code === 0, r.err.join("\n"));
+    assert(r.out.some((l) => l.includes("printed 1.0.1")), r.out.join("\n"));
+  });
+});
+
+// ─── job plist: comments, the Program key, and the not-loaded hint ──────────
+
+/** The live job plist with `extra` placed above its <key>ProgramArguments</key>. */
+function jobPlistWith(extra: string, script: string = BARE_SCRIPT): string {
+  return jobPlistXml(script).replace("  <key>ProgramArguments</key>", `${extra}\n  <key>ProgramArguments</key>`);
+}
+
+const DEAD_BLOCK = [
+  `<!--`,
+  `  <key>ProgramArguments</key>`,
+  `  <array>`,
+  `    <string>/bin/sh</string>`,
+  `    <string>-lc</string>`,
+  `    <string>echo an older job</string>`,
+  `  </array>`,
+  `-->`,
+].join("\n");
+
+test("release", "a commented-out ProgramArguments block does not hide, or stand in for, the live one", () => {
+  // A dead block above a live one: the live one is read, and the live one is rewritten.
+  const both = jobPlistWith(DEAD_BLOCK);
+  const read = readJobPlist(both);
+  assert(read.ok && read.form === "bare", JSON.stringify(read));
+  const pinned = pinJobPlist(both);
+  const after = readJobPlist(pinned);
+  assert(after.ok && after.form === "pinned", JSON.stringify(after));
+  assert(pinned.includes(DEAD_BLOCK), "the commented-out block was changed");
+  assert(pinned.includes("echo an older job"), "the commented-out block lost its text");
+
+  // A dead block and nothing else is not a job.
+  const onlyDead = jobPlistXml(BARE_SCRIPT).replace(
+    /\s+<key>ProgramArguments<\/key>[\s\S]*?<\/array>/,
+    DEAD_BLOCK,
+  );
+  const refused = readJobPlistText(onlyDead);
+  assert(!refused.ok && refused.reason.includes("exactly once"), JSON.stringify(refused));
+  assert(!readJobPlist(onlyDead).ok, "a plist with only a commented-out job was accepted");
+
+  // A comment that merely mentions the key is not a second block either.
+  const mention = readJobPlist(jobPlistWith("<!-- see <key>ProgramArguments</key> below -->"));
+  assert(mention.ok && mention.form === "bare", JSON.stringify(mention));
+});
+
+test("release", "a Program key outside a comment is refused, because it overrides ProgramArguments[0]", () => {
+  const withProgram = jobPlistWith("  <key>Program</key>\n  <string>/usr/bin/true</string>");
+  const refused = readJobPlist(withProgram);
+  assert(!refused.ok && refused.reason.includes("Program key"), JSON.stringify(refused));
+  let threw = false;
+  try {
+    pinJobPlist(withProgram);
+  } catch {
+    threw = true;
+  }
+  assert(threw, "pinJobPlist rewrote a plist with a Program key");
+  const commented = readJobPlist(jobPlistWith("<!-- <key>Program</key> was here -->"));
+  assert(commented.ok, JSON.stringify(commented));
+  // ProgramArguments itself is not the Program key.
+  assert(readJobPlist(jobPlistXml(BARE_SCRIPT)).ok, "the plain job plist was refused");
+});
+
+test("release", "a load that exits 0 without loading the agent says the 08:30 job will not run and how to load it", () => {
+  withReleaseFixture((fx) => {
+    writePlistFile(fx.plistPath, jobPlistXml(BARE_SCRIPT));
+    const r = pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: false, load: "lies" }).run));
+    assert(r.code === 1, "an agent that never loaded was reported loaded");
+    assert(
+      r.err.some(
+        (l) =>
+          l.includes(`launchctl load exited 0 but ${JOB_LABEL} is not loaded`) &&
+          l.includes("the 08:30 job will not run") &&
+          l.includes(`load it with: launchctl load ${fx.plistPath}`),
+      ),
+      r.err.join("\n"),
+    );
+  });
+});
+
+// The comment stripper is a regex. These plists make it and launchd disagree, so
+// each is refused outright (and, being refused by readJobPlist, never rewritten).
+const HIDDEN_XML_REASON = "the job plist uses XML that Chamber does not read";
+
+/** The live job plist with `extra` placed just before its closing </dict>. */
+function jobPlistEnding(extra: string): string {
+  return jobPlistXml(BARE_SCRIPT).replace("</dict>", `${extra}\n</dict>`);
+}
+
+function assertNeverRead(xml: string, what: string): void {
+  // The text reader, which is the whole check where there is no plutil, names
+  // the XML it will not read.
+  const text = readJobPlistText(xml);
+  assert(!text.ok && text.reason.startsWith(HIDDEN_XML_REASON), `${what} was read by the text reader: ${JSON.stringify(text)}`);
+  // Whichever reader this machine uses (plutil on a Mac) refuses it too.
+  const read = readJobPlist(xml);
+  assert(!read.ok, `${what} was read: ${JSON.stringify(read)}`);
+  let threw = false;
+  try {
+    pinJobPlist(xml);
+  } catch {
+    threw = true;
+  }
+  assert(threw, `pinJobPlist rewrote a plist with ${what}`);
+}
+
+test("release", "a Program key hidden between two CDATA sections that hold comment markers is refused", () => {
+  // To the regex stripper everything from the first `<!--` to the last `-->` is
+  // one comment; to a parser the Program key between them is real.
+  const xml = jobPlistEnding(
+    [
+      `  <key>X</key><string><![CDATA[ <!-- ]]></string>`,
+      `  <key>Program</key><string>/usr/bin/true</string>`,
+      `  <key>Y</key><string><![CDATA[ --> ]]></string>`,
+    ].join("\n"),
+  );
+  assertNeverRead(xml, "a Program key between CDATA sections");
+});
+
+test("release", "an entity-encoded key is refused, because launchd decodes it to Program", () => {
+  const xml = jobPlistEnding("  <key>Progr&#97;m</key>\n  <string>/usr/bin/true</string>");
+  assertNeverRead(xml, "an entity-encoded key");
+});
+
+test("release", "an unterminated comment is refused, before or after the block, and plutil agrees it is not a plist", () => {
+  const before = jobPlistWith("<!-- never closed");
+  const after = jobPlistEnding("<!-- never closed");
+  assertNeverRead(before, "an unterminated comment before the block");
+  assertNeverRead(after, "an unterminated comment after the block");
+  // A comment that was closed, and one that has `--` inside it, are still plists.
+  assert(readJobPlist(jobPlistWith("<!-- closed -->")).ok, "a closed comment was refused");
+  const dashes = readJobPlist(jobPlistWith("<!-- a -- b --- c -->"));
+  assert(dashes.ok && dashes.form === "bare", `a comment containing -- was refused: ${JSON.stringify(dashes)}`);
+
+  if (!havePlutil()) {
+    process.stdout.write("      (plutil is not available: skipped the check that plutil -lint rejects the unterminated comment)\n");
+    return;
+  }
+  withReleaseFixture((fx) => {
+    const lintOf = (name: string, xml: string): number | null => {
+      const file = join(fx.root, name);
+      writeFileSync(file, xml);
+      return spawnSync(pinApi.PLUTIL_PATH, ["-lint", file], { encoding: "utf8" }).status;
+    };
+    assert(lintOf("ok.plist", jobPlistXml(BARE_SCRIPT)) === 0, "plutil -lint rejects the plain job plist; the control is broken");
+    assert(lintOf("before.plist", before) !== 0, "plutil -lint accepts a plist with an unterminated comment before the block");
+    assert(lintOf("after.plist", after) !== 0, "plutil -lint accepts a plist with an unterminated comment after the block");
+  });
+});
+
+/** Whether this machine has plutil, the parser launchd's own plist reader is built on. */
+function havePlutil(): boolean {
+  return plutilParser("").kind !== "unavailable";
+}
+
+/** What plutil makes of `xml`: its JSON, or null when it refuses or is absent. */
+function plutilJson(xml: string): string | null {
+  const parsed = plutilParser(xml);
+  return parsed.kind === "parsed" ? JSON.stringify(parsed.value) : null;
+}
+
+// Two shapes that hid a Program key from the text reader while plutil (and so
+// launchd) still saw it. Each is refused by the text reader on every machine and
+// by plutil's verdict on a Mac.
+const PI_HIDING_COMMENT = jobPlistEnding(
+  [
+    `  <?x <!-- ?>`,
+    `  <key>Program</key><string>/usr/bin/true</string>`,
+    `  <?y --> ?>`,
+  ].join("\n"),
+);
+
+const KEY_TAG_VARIANTS: ReadonlyArray<readonly [string, string]> = [
+  ["a space inside the opening tag", `  <key >Program</key><string>/usr/bin/true</string>`],
+  ["a newline inside the closing tag", `  <key>Program</key\n><string>/usr/bin/true</string>`],
+  ["an attribute on the opening tag", `  <key a="b">Program</key><string>/usr/bin/true</string>`],
+];
+
+test("release", "a processing instruction that holds comment markers cannot hide a Program key", () => {
+  assertNeverRead(PI_HIDING_COMMENT, "a Program key between processing instructions");
+  assert(!readJobPlist(PI_HIDING_COMMENT, noPlistParser).ok, "the fallback reader accepted it");
+  if (!havePlutil()) {
+    process.stdout.write("      (plutil is not available: skipped the check that plutil sees the Program key)\n");
+    return;
+  }
+  const seen = plutilJson(PI_HIDING_COMMENT);
+  assert(seen !== null && seen.includes('"Program"'), `the control is broken, plutil does not see a Program key: ${seen}`);
+  const read = readJobPlist(PI_HIDING_COMMENT);
+  assert(!read.ok && read.reason.includes("Program key"), `plutil's verdict was not a Program refusal: ${JSON.stringify(read)}`);
+});
+
+test("release", "a key tag with whitespace or an attribute cannot hide a Program key", () => {
+  for (const [what, key] of KEY_TAG_VARIANTS) {
+    const xml = jobPlistEnding(key);
+    assertNeverRead(xml, what);
+    assert(!readJobPlist(xml, noPlistParser).ok, `${what}: the fallback reader accepted it`);
+    if (!havePlutil()) continue;
+    const seen = plutilJson(xml);
+    assert(seen !== null && seen.includes('"Program"'), `${what}: plutil does not see a Program key: ${seen}`);
+    const read = readJobPlist(xml);
+    assert(!read.ok && read.reason.includes("Program key"), `${what}: plutil's verdict was ${JSON.stringify(read)}`);
+  }
+  if (!havePlutil()) {
+    process.stdout.write("      (plutil is not available: skipped the check that plutil sees the Program key)\n");
+  }
+});
+
+test("release", "where plutil exists its verdict decides, and a rewrite that changes nothing launchd runs is refused", () => {
+  if (!havePlutil()) {
+    process.stdout.write("      (plutil is not available: skipped the plutil verdict and rewrite checks)\n");
+    return;
+  }
+  // Two ProgramArguments: plutil keeps the last, the shipped script, so the
+  // plist is a bare job. The text reader refuses two keys outright.
+  const first = [
+    `  <key>ProgramArguments</key>`,
+    `  <array><string>/bin/sh</string><string>-lc</string><string>echo first</string></array>`,
+  ].join("\n");
+  const twice = jobPlistXml(BARE_SCRIPT).replace("  <key>ProgramArguments</key>", `${first}\n  <key>ProgramArguments</key>`);
+  assert(!readJobPlistText(twice).ok, "the text reader accepted two ProgramArguments");
+  const read = readJobPlist(twice);
+  assert(read.ok && read.form === "bare", `plutil's last-key-wins reading was not taken: ${JSON.stringify(read)}`);
+  // The splice would rewrite the first block; plutil, reading the rewrite, still
+  // sees the last one unchanged. The rewrite is checked, not the input.
+  let said = "";
+  try {
+    pinJobPlist(twice);
+  } catch (e) {
+    said = e instanceof Error ? e.message : String(e);
+  }
+  assert(said.includes("did not change the script launchd will run"), `pin rewrote a plist whose live script it did not change: "${said}"`);
+
+  // Valid, and equal to the shipped script, but not in the plain form the
+  // splice can rewrite: accepted by the reader, refused by the rewrite.
+  const cdata = jobPlistXml(`<![CDATA[${BARE_SCRIPT}]]>`);
+  const readCdata = readJobPlist(cdata);
+  assert(readCdata.ok && readCdata.form === "bare", `plutil's reading of a CDATA script: ${JSON.stringify(readCdata)}`);
+  let cdataSaid = "";
+  try {
+    pinJobPlist(cdata);
+  } catch (e) {
+    cdataSaid = e instanceof Error ? e.message : String(e);
+  }
+  assert(cdataSaid.includes("not in the plain form"), `pin did not explain why it could not rewrite: "${cdataSaid}"`);
+
+  // plutil's refusal is final. This plist is one the text reader would accept
+  // (a <data> value is just XML to it) and plutil cannot convert, so a pin that
+  // trusted the text over plutil would rewrite a file launchd may read differently.
+  const withData = jobPlistEnding("  <key>X</key>\n  <data>AAAA</data>");
+  assert(readJobPlistText(withData).ok, "the control is broken: the text reader refuses a plist with a data value");
+  const refusedData = readJobPlist(withData);
+  assert(!refusedData.ok && refusedData.reason.startsWith("plutil"), `plutil's refusal was not final: ${JSON.stringify(refusedData)}`);
+});
+
+test("release", "without plutil the text reader still reads and rewrites the shipped plist", () => {
+  const bare = jobPlistXml(BARE_SCRIPT);
+  const read = readJobPlist(bare, noPlistParser);
+  assert(read.ok && read.form === "bare", JSON.stringify(read));
+  const pinned = pinJobPlist(bare, noPlistParser);
+  const again = readJobPlist(pinned, noPlistParser);
+  assert(again.ok && again.form === "pinned", JSON.stringify(again));
+  assert(pinned.replace(PINNED_SCRIPT, "SCRIPT") === bare.replace(BARE_SCRIPT, "SCRIPT"), "pinning changed more than the script");
+  // plutil, where there is one, agrees about the same files.
+  if (havePlutil()) {
+    const a = readJobPlist(bare);
+    const b = readJobPlist(pinned);
+    assert(a.ok && a.form === "bare" && b.ok && b.form === "pinned", `plutil disagrees: ${JSON.stringify([a, b])}`);
+  }
+});
+
+test("release", "an http(s) origin the URL parser rejects is refused, not waved through, and never echoed", () => {
+  withReleaseFixture((fx) => {
+    // Assembled here so no literal credential sits in this file.
+    const secret = ["hunter", "2"].join("");
+    for (const url of [
+      `https://u:${secret}@host:99999/x`, // port out of range
+      `https://u:p#${secret}@host/x`, // a fragment hides the host from the parser
+      `HTTP://u:${secret}@[bad/x`, // unterminated IPv6 literal, scheme in capitals
+    ]) {
+      assert(originCredentialRefusal(url) !== null, `a rejected http(s) URL passed the check: ${url.replace(secret, "<s>")}`);
+      fixtureGit(fx.source, ["config", "remote.origin.url", url]);
+      const r = pinCheckout({ tag: "v1", sourceRoot: fx.source, releaseDir: fx.releaseDir });
+      assert(!r.ok && r.reason.includes("could not be parsed"), JSON.stringify(r));
+      assert(!r.reason.includes(secret) && !r.reason.includes("host"), "the refusal echoed the URL");
+      assert(!existsSync(dirname(fx.releaseDir)), "a refused pin created a directory");
+    }
+    // Not http(s): scp-like and ssh origins still go through to git.
+    for (const url of ["ssh://git@host:99999/x", "git@host:org/r.git", "ftp://u:p@host:99999/x"]) {
+      assert(originCredentialRefusal(url) === null, `${url} was refused`);
+    }
+  });
+});
+
+test("release", "a plist write that fails is a refusal, not a crash, and leaves the plist and no temp file", () => {
+  withReleaseFixture((fx) => {
+    const canTestPermissions = (process.getuid?.() ?? 0) !== 0;
+    assert(canTestPermissions, "this test needs a non-root user: root writes into a 0555 directory");
+    const bare = jobPlistXml(BARE_SCRIPT);
+    writePlistFile(fx.plistPath, bare);
+    // The release is already pinned, so pinRelease reaches pinAgent with a bare plist to rewrite.
+    assert(pinCheckout({ tag: "v1", sourceRoot: fx.source, releaseDir: fx.releaseDir }).ok, "v1 refused");
+    const plistDir = dirname(fx.plistPath);
+    const lc = fakeLaunchctl({ loaded: true });
+    let r: PinOutcome = { code: 0, out: [], err: [] };
+    let threw = "";
+    chmodSync(plistDir, 0o555);
+    try {
+      try {
+        r = pinRelease(pinOpts(fx, "v1", lc.run));
+      } catch (e) {
+        threw = e instanceof Error ? e.message : String(e);
+      }
+    } finally {
+      chmodSync(plistDir, 0o755);
+    }
+    assert(threw === "", `pinRelease threw: ${threw}`);
+    assert(r.code === 1, JSON.stringify(r));
+    assert(
+      r.err.some((l) => l.startsWith(`chamber pin: could not write ${fx.plistPath}: `) && l.includes("the job was not changed")),
+      r.err.join("\n"),
+    );
+    assert(readFileSync(fx.plistPath, "utf8") === bare, "the plist changed");
+    const stray = readdirSync(plistDir).filter((name) => name.includes(".tmp-"));
+    assert(stray.length === 0, `a temp file was left behind: ${stray.join(", ")}`);
+    assert(lc.calls.length === 0, `launchctl was called after a failed write: ${lc.calls.join(" | ")}`);
+  });
+});
+
+// ─── daily snapshot: release checkout, exit status, plist ───────────────────
+
+/**
+ * Run scripts/daily-snapshot.sh in a throwaway HOME and return the report it
+ * wrote. CHAMBER_REPO names a directory that does not exist, so the script's
+ * Gates section stops at its `cd` and the run needs no test suite and no
+ * probes. A `chamber` that announces itself is first on PATH, so a report that
+ * contains its output was produced by the development command.
+ */
+function runSnapshot(
+  home: string,
+  release: { verifyExit: number; tag?: string; ledger?: boolean } | null,
+  withDevCheckout = false,
+): string {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const bin = join(home, "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "chamber"), '#!/bin/sh\necho "DEV CHAMBER CALLED: $*"\nexit 7\n');
+  chmodSync(join(bin, "chamber"), 0o755);
+  if (release !== null) {
+    const dir = join(home, ".local", "share", "chamber-release", "bin");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "chamber.js"),
+      [
+        "const cmd = process.argv[2];",
+        'if (cmd === "verify") {',
+        '  console.log("3 belief(s) checked, 1 with no verified support left, 0 with some support lost");',
+        `  process.exit(${release.verifyExit});`,
+        "}",
+        'if (cmd === "corpus") console.log("corpus from the release checkout");',
+        "",
+      ].join("\n"),
+    );
+    if (release.ledger === true) {
+      // Stand-ins for the two modules the Ledger section imports. They announce
+      // themselves, so a Ledger that ran this code can be told from one that ran
+      // any other.
+      const src = join(home, ".local", "share", "chamber-release", "src");
+      mkdirSync(src, { recursive: true });
+      writeFileSync(
+        join(src, "db.ts"),
+        [
+          "export function openChamberDb(path: string) {",
+          '  console.log("ledger code: release, opened " + path);',
+          "  return { prepare: () => ({ get: () => ({ c: 7 }) }) };",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      writeFileSync(
+        join(src, "audit.ts"),
+        'export function verifyAuditChain() { return { ok: true, from: "release" }; }\n',
+      );
+    }
+    if (release.tag !== undefined) {
+      // The release checkout is a git clone that `chamber pin` checked out at a
+      // tag. Built with plumbing, like every fixture repo here.
+      const checkout = join(home, ".local", "share", "chamber-release");
+      fixtureGit(checkout, ["init", "--quiet"]);
+      const sha = fixtureCommit(checkout, { "README.md": "release\n" }, "release");
+      fixtureGit(checkout, ["update-ref", "HEAD", sha]);
+      fixtureGit(checkout, ["tag", release.tag, sha]);
+    }
+  }
+  const devRepo = join(home, "no-dev-checkout");
+  if (withDevCheckout) {
+    // A development checkout that exists, whose database modules leave a mark
+    // if anything imports them. npm, npx and timeout are stand-ins too, so the
+    // Gates section neither runs the suite nor reaches for the network.
+    mkdirSync(join(devRepo, "src"), { recursive: true });
+    writeFileSync(
+      join(devRepo, "src", "db.ts"),
+      [
+        'import { writeFileSync } from "node:fs";',
+        "export function openChamberDb(path: string) {",
+        '  writeFileSync(process.env.HOME + "/DEV_DB_OPENED", path);',
+        "  return { prepare: () => ({ get: () => ({ c: 1 }) }) };",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(join(devRepo, "src", "audit.ts"), "export function verifyAuditChain() { return { ok: true, from: \"dev\" }; }\n");
+    for (const name of ["npm", "npx", "timeout"]) {
+      writeFileSync(join(bin, name), "#!/bin/sh\nexit 0\n");
+      chmodSync(join(bin, name), 0o755);
+    }
+  }
+  const r = spawnSync("sh", [join(root, "scripts", "daily-snapshot.sh")], {
+    encoding: "utf8",
+    timeout: 60_000,
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH ?? ""}`,
+      HOME: home,
+      CHAMBER_REPO: devRepo,
+      CHAMBER_REPORT_DIR: join(home, "reports"),
+    },
+  });
+  assert(r.error === undefined, `the script did not run: ${r.error}`);
+  const day = spawnSync("date", ["+%Y-%m-%d"], { encoding: "utf8" }).stdout.trim();
+  return readFileSync(join(home, "reports", `${day}.md`), "utf8");
+}
+
+test("release", "the daily snapshot records verify's own exit status from the release checkout", () => {
+  const home = mkdtempSync(join(tmpdir(), "chamber-snapshot-"));
+  try {
+    const report = runSnapshot(home, { verifyExit: 1, tag: "v9.9.9" });
+    assert(report.includes("3 belief(s) checked, 1 with no verified support left"), report);
+    assert(report.includes("corpus from the release checkout"), "the Corpus section did not run the release checkout");
+    assert(/^verify exit code: 1$/m.test(report), `the report must carry verify's exit status (1):\n${report}`);
+    assert(/^release: v9\.9\.9$/m.test(report), `the report must name the release that ran:\n${report}`);
+    assert(!report.includes("DEV CHAMBER CALLED"), "the report ran the chamber on PATH");
+    assert(!report.includes("release checkout missing"), "the release checkout was there");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("release", "the daily snapshot says the release checkout is missing instead of calling the dev chamber", () => {
+  const home = mkdtempSync(join(tmpdir(), "chamber-snapshot-"));
+  try {
+    const report = runSnapshot(home, null);
+    const said = report.split("release checkout missing: run chamber pin <tag>").length - 1;
+    assert(said === 3, `expected the message in the Drift, Corpus and Ledger sections, found it ${said} times:\n${report}`);
+    assert(/^verify exit code: n\/a$/m.test(report), `no exit status to report:\n${report}`);
+    assert(/^release: none$/m.test(report), `no release ran, and the report must say so:\n${report}`);
+    assert(!report.includes("DEV CHAMBER CALLED"), "the report ran the chamber on PATH");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("release", "the daily snapshot's Ledger opens the database with the release checkout's code, never the development checkout's", () => {
+  const home = mkdtempSync(join(tmpdir(), "chamber-snapshot-"));
+  try {
+    // Both checkouts have a src/db.ts. Only the release's may open the live file.
+    const report = runSnapshot(home, { verifyExit: 0, ledger: true }, true);
+    const live = join(home, ".local", "share", "chamber", "chamber.sqlite");
+    assert(report.includes(`ledger code: release, opened ${live}`), `the Ledger did not open the live database with the release's code:\n${report}`);
+    assert(/^beliefs \(total\)\s+7$/m.test(report), `the Ledger counts did not come from the release's database handle:\n${report}`);
+    assert(report.includes('"from":"release"'), `the audit chain was not verified by the release's code:\n${report}`);
+    assert(!existsSync(join(home, "DEV_DB_OPENED")), "the development checkout's src/db.ts opened the database");
+    assert(!report.includes('"from":"dev"'), "the development checkout's audit code ran");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("release", "the daily snapshot does not take the release name from a repository around HOME", () => {
+  const home = mkdtempSync(join(tmpdir(), "chamber-snapshot-"));
+  try {
+    // HOME itself is a tagged git repository, and the release checkout under
+    // it has chamber.js but no .git. Git run from the checkout would walk up
+    // and answer with HOME's tag.
+    fixtureGit(home, ["init", "--quiet"]);
+    const sha = fixtureCommit(home, { "README.md": "home\n" }, "home");
+    fixtureGit(home, ["update-ref", "HEAD", sha]);
+    fixtureGit(home, ["tag", "vHOME", sha]);
+    const report = runSnapshot(home, { verifyExit: 0 });
+    assert(/^release: unknown$/m.test(report), `a checkout without .git has no known release:\n${report}`);
+    assert(!report.includes("vHOME"), `the report named the tag of the repository around HOME:\n${report}`);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("release", "the daily snapshot has no stale labels, and its plist runs the release checkout's copy", () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const script = readFileSync(join(root, "scripts", "daily-snapshot.sh"), "utf8");
+  assert(!script.includes("known-failing"), "a stale known-failing label is back");
+  const plist = readFileSync(join(root, "deploy", "launchd", "com.chamber.daily-snapshot.plist"), "utf8");
+  assert(
+    plist.includes("<string>$HOME/.local/share/chamber-release/scripts/daily-snapshot.sh</string>"),
+    "the plist does not run the release checkout's copy of the script",
+  );
+  assert(!plist.includes("Projects/chamber/scripts"), "the plist still names the development checkout");
+});
+
+test("config", "the docs agree with the code: limitation count, sandbox claims, backup pointer, verify samples", () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const read = (...parts: string[]): string => readFileSync(join(root, ...parts), "utf8");
+
+  // README states how many limitations the file documents.
+  const limits = read("docs", "KNOWN_LIMITATIONS.md");
+  const entries = (limits.match(/^## /gm) ?? []).length;
+  const words = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+    "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "twenty-one",
+    "twenty-two", "twenty-three", "twenty-four", "twenty-five", "twenty-six", "twenty-seven", "twenty-eight",
+    "twenty-nine", "thirty",
+  ];
+  const readme = read("README.md");
+  const said = /([A-Za-z]+(?:-[a-z]+)?) limitations are documented there/.exec(readme);
+  assert(said !== null, "README no longer says how many limitations are documented");
+  assert(
+    words.indexOf(said[1]!.toLowerCase()) === entries,
+    `README says "${said[1]}" limitations; docs/KNOWN_LIMITATIONS.md has ${entries} entries`,
+  );
+
+  // The sandbox is described as it is in src/sandbox.ts, everywhere it was described.
+  assert(!limits.includes("## 1. The sandbox does not isolate"), "entry 1 still has the old title");
+  const entry1 = limits.slice(limits.indexOf("\n## 1. "), limits.indexOf("\n## 2. "));
+  assert(entry1.length > 0, "KNOWN_LIMITATIONS has no entry 1 followed by an entry 2");
+  for (const needle of ["probes/sandbox_confines.ts", "ISOLATING_BACKENDS", "CHAMBER_SANDBOX_REQUIRED=0"]) {
+    assert(entry1.includes(needle), `entry 1 does not mention ${needle}`);
+  }
+  // The command is `tool-synth` (src/cli.ts); a doc that names another one sends the reader nowhere.
+  assert(read("src", "cli.ts").includes('case "tool-synth":'), "the CLI no longer has tool-synth; update this test");
+  for (const doc of [limits, readme, read("deploy", "SCHEDULING.md"), read("docs", "BACKUP.md")]) {
+    assert(!doc.includes("tool synth"), "a doc names `chamber tool synth`; the command is `tool-synth`");
+  }
+  assert(!readme.includes("does not fail closed"), "README still says CHAMBER_SANDBOX_REQUIRED does not fail closed");
+  assert(read("benchmarks", "BENCHMARK.md").includes("As of 2026-08-02 the sandbox did not isolate"), "BENCHMARK T1 row lost its date");
+  assert(!limits.includes("one was closed in deploy: `src/checkpoint_export.ts`"), "entry 3 still claims a scheduled export");
+
+  // Backups.
+  const pilot = read("deploy", "PILOT.md");
+  assert(!pilot.includes("cp chamber.sqlite chamber.sqlite.bak"), "PILOT.md still tells the operator to cp the database");
+  assert(pilot.includes("docs/BACKUP.md"), "PILOT.md does not point at docs/BACKUP.md");
+  const backup = read("docs", "BACKUP.md");
+  for (const needle of [
+    ".backup", "VACUUM INTO", "-wal", "-shm", "chamber config show", "chamber verify", "chamber checkpoint verify", "chmod 600",
+    // Restore must stop every process that opens the database, then prove none does.
+    "chamber-slack.service", "chamber-discord.service", "com.chamber.daily-snapshot.plist", "chamber mcp", 'lsof "$DB"',
+    // A backup leaks what the database holds, and its tokens open only under the key it does not hold.
+    "OAuth tokens", "CHAMBER_TOKEN_KEY", "CHAMBER_ALLOW_PLAINTEXT_SECRETS=1",
+  ]) {
+    assert(backup.includes(needle), `docs/BACKUP.md does not mention ${needle}`);
+  }
+
+  // Scheduling: samples as verify prints them now, and the two operator notes.
+  const sched = read("deploy", "SCHEDULING.md");
+  for (const line of sched.split("\n").filter((l) => l.includes("belief(s) checked"))) {
+    assert(line.endsWith("with some support lost"), `a sample verify line is missing the last count: ${line}`);
+  }
+  assert((sched.match(/^=== verify exit \d ===$/gm) ?? []).length >= 3, "the samples do not end with the job's exit line");
+  assert((sched.match(/^ {2}database = .*\[from default\]$/gm) ?? []).length >= 3, "the samples do not show the database line");
+  const schedFlat = sched.replace(/\s+/g, " ");
+  assert(schedFlat.includes("not over SSH") && schedFlat.includes("`unload` stops the job"), "the pin notes are missing");
+  // What pin does besides the checkout: the refusals it makes, the run proof, and what a failed proof leaves.
+  for (const needle of ["`Program` key", "username or password", "`node bin/chamber.js --version`", "throwaway clone"]) {
+    assert(schedFlat.includes(needle), `SCHEDULING.md does not describe pin's ${needle}`);
+  }
+  // Pin tries the release before it moves the checkout. The earlier text said it
+  // moved first and put the checkout back, which left a window nobody was told about.
+  const changelogFlat = read("CHANGELOG.md").replace(/\s+/g, " ");
+  assert(!schedFlat.includes("puts the checkout back"), "SCHEDULING.md still says pin puts the checkout back");
+  assert(!changelogFlat.includes("puts the checkout back"), "CHANGELOG.md still says pin puts the checkout back");
+  assert(changelogFlat.includes("throwaway clone"), "CHANGELOG.md does not say where pin tries the release");
+  // What is still open is named: the move itself, the repair, and the scratch clone of a killed pin.
+  for (const needle of ["neither the old release nor the new one", "checkout --force --detach <tag>", "chamber-pin-proof-"]) {
+    assert(schedFlat.includes(needle), `SCHEDULING.md does not name what is still open after the proof: ${needle}`);
+  }
+  assert(sched.includes("This takes effect for a release tag that contains this script"), "the daily-snapshot effective-date note is missing");
+  assert(sched.includes("`release: <tag>`"), "the daily-snapshot section does not mention the release line");
+
+  // Entry 13 is a claim about what the scheduled job's log shows. It went stale
+  // when the job began to log the database line and verify's exit status, and
+  // nothing noticed, so it is checked against the script that prints them.
+  assert(
+    BARE_SCRIPT.includes("config show 2>/dev/null | grep database") && BARE_SCRIPT.includes("=== verify exit $rc ==="),
+    "the job script no longer logs the database line and verify's exit status; rewrite KNOWN_LIMITATIONS entry 13",
+  );
+  assert(
+    read("src", "cli.ts").includes("JSON.stringify({ database: resolvedDbPath, ...vr }"),
+    "verify --json no longer prints the database; rewrite KNOWN_LIMITATIONS entry 13",
+  );
+  const entry13 = limits.slice(limits.indexOf("\n## 13. "), limits.indexOf("\n## 14. "));
+  assert(entry13.length > 0, "KNOWN_LIMITATIONS has no entry 13 followed by an entry 14");
+  const entry13Flat = entry13.replace(/\s+/g, " ");
+  for (const stale of ["names neither its database nor its exit status", "does not echo it", "states the path nowhere"]) {
+    assert(!entry13Flat.includes(stale), `entry 13 still says: "${stale}"`);
+  }
+  for (const needle of ["=== verify exit N ===", "config show", "!! ingest FAILED", "verify --json"]) {
+    assert(entry13Flat.includes(needle), `entry 13 does not mention ${needle}`);
+  }
+  // Line numbers rot: the ones this entry had pointed at a different function.
+  assert(!/src\/cli\.ts:\d/.test(entry13), "entry 13 cites src/cli.ts by line number");
+  assert(
+    schedFlat.includes("Ledger section opens the live database with that checkout's `src/db.ts`"),
+    "the daily-snapshot section does not say which code opens the database",
+  );
+});
+
+// ─── fix wave 5: the precheck rehearses the rewrite, the rewrite fails closed, the fallback reads one prolog ───
+
+/**
+ * Job plists the reader accepts as the bare job but that pin's text splice cannot
+ * rewrite in place. `said` is the part of pin's own refusal that names why.
+ */
+function unrewritablePlists(): ReadonlyArray<{ what: string; xml: string; said: string }> {
+  const firstBlock = [
+    `  <key>ProgramArguments</key>`,
+    `  <array><string>/bin/sh</string><string>-lc</string><string>echo first</string></array>`,
+  ].join("\n");
+  return [
+    { what: "a script in CDATA", xml: jobPlistXml(`<![CDATA[${BARE_SCRIPT}]]>`), said: "plain form" },
+    {
+      what: "a JSON plist",
+      xml: JSON.stringify({ Label: JOB_LABEL, ProgramArguments: ["/bin/sh", "-lc", BARE_SCRIPT] }),
+      said: "plain form",
+    },
+    {
+      what: "two ProgramArguments, the last one the shipped script",
+      xml: jobPlistXml(BARE_SCRIPT).replace("  <key>ProgramArguments</key>", `${firstBlock}\n  <key>ProgramArguments</key>`),
+      said: "did not change the script launchd will run",
+    },
+  ];
+}
+
+test("release", "a plist pin can read but not rewrite is refused before the fetch and the move", () => {
+  for (const { what, xml, said } of unrewritablePlists()) {
+    withReleaseFixture((fx) => {
+      assert(pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: false }).run)).code === 0, `${what}: the first pin failed`);
+      writePlistFile(fx.plistPath, xml);
+      const work = join(fx.root, "work");
+      const lc = fakeLaunchctl({ loaded: true });
+      const r = pinRelease({ ...pinOpts(fx, "v2", lc.run), workDir: work });
+      assert(r.code === 1, `${what}: pin went ahead: ${r.out.join(" | ")}`);
+      assert(
+        r.err.some((l) => l.includes(fx.plistPath) && l.endsWith("Nothing was moved.")),
+        `${what}: the refusal did not say nothing was moved:\n${r.err.join("\n")}`,
+      );
+      if (havePlutil()) {
+        // The control: the reader alone accepts this plist, so it is the rehearsal
+        // of the rewrite that refused it, and it says why.
+        const read = readJobPlist(xml);
+        assert(read.ok && read.form === "bare", `${what}: the reader no longer accepts it, so this proves nothing: ${JSON.stringify(read)}`);
+        assert(r.err.some((l) => l.includes(said)), `${what}: the refusal does not say why ("${said}"):\n${r.err.join("\n")}`);
+      }
+      assert(headOf(fx.releaseDir) === fx.v1, `${what}: the checkout moved`);
+      assert(readFileSync(join(fx.releaseDir, "README.md"), "utf8") === "one\n", `${what}: the working tree changed`);
+      assert(!existsSync(join(fx.releaseDir, "CHANGES.md")), `${what}: v2's file is on disk`);
+      assert(readFileSync(fx.plistPath, "utf8") === xml, `${what}: the plist was rewritten`);
+      assert(lc.calls.length === 0, `${what}: launchctl was called: ${lc.calls.join(" | ")}`);
+      assert(!existsSync(work), `${what}: a release was tried before the plist was refused`);
+    });
+  }
+  if (!havePlutil()) {
+    process.stdout.write("      (plutil is not available: the reader refuses these shapes itself, so this run did not exercise the rehearsal)\n");
+  }
+});
+
+test("release", "a rewrite the parser cannot compare with the original is refused", () => {
+  const bare = jobPlistXml(BARE_SCRIPT);
+  const dictWith = (script: string): PlistParse => ({
+    kind: "parsed",
+    value: { Label: JOB_LABEL, ProgramArguments: ["/bin/sh", "-lc", script] },
+  });
+  const gone: PlistParse = { kind: "unavailable" };
+  // A parser with one answer for the original text and another for anything else.
+  const answering = (original: PlistParse, rewrite: PlistParse): PlistParser => (xml) => (xml === bare ? original : rewrite);
+  const refusal = (parse: PlistParser): string => {
+    try {
+      pinJobPlist(bare, parse);
+    } catch (e) {
+      return e instanceof Error ? e.message : String(e);
+    }
+    return "";
+  };
+  // Parsed before, gone after; gone before, parsed after. Neither shows that only
+  // the script changed, so neither may be written.
+  const half1 = refusal(answering(dictWith(BARE_SCRIPT), gone));
+  assert(half1.includes("cannot be compared"), `a rewrite the parser would not parse was written: "${half1}"`);
+  const half2 = refusal(answering(gone, dictWith(PINNED_SCRIPT)));
+  assert(half2.includes("cannot be compared"), `an original the parser would not parse was written over: "${half2}"`);
+  // Controls: two parses that agree, and no parser at all (Linux, CI), still write.
+  assert(refusal(answering(dictWith(BARE_SCRIPT), dictWith(PINNED_SCRIPT))) === "", "two matching parses were refused");
+  assert(pinJobPlist(bare, answering(gone, gone)) === pinJobPlist(bare, noPlistParser), "no parser at all no longer falls back to the text reader");
+});
+
+test("release", "pinJobPlist parses the original once and the rewrite once", () => {
+  const bare = jobPlistXml(BARE_SCRIPT);
+  let parses = 0;
+  const counting: PlistParser = (xml) => {
+    parses += 1;
+    return plutilParser(xml);
+  };
+  pinJobPlist(bare, counting);
+  assert(parses === 2, `pinJobPlist parsed ${parses} times, not once for the original and once for the rewrite`);
+  parses = 0;
+  readJobPlist(bare, counting);
+  assert(parses === 1, `readJobPlist parsed ${parses} times`);
+});
+
+test("release", "the text reader reads one prolog, the shipped one, and nothing else", () => {
+  assert(
+    pinApi.SHIPPED_PROLOG === FIXTURE_PROLOG,
+    "SHIPPED_PROLOG is not the first three lines of deploy/launchd/com.chamber.verify.plist",
+  );
+  const template = readJobPlist(SHIPPED_PLIST_TEXT, noPlistParser);
+  assert(template.ok && template.form === "pinned", `the shipped plist does not read without plutil: ${JSON.stringify(template)}`);
+  const bare = jobPlistXml(BARE_SCRIPT);
+  assert(readJobPlistText(bare).ok, "the fixture does not read");
+  const body = bare.slice(FIXTURE_PROLOG.length);
+  const others: ReadonlyArray<readonly [string, string]> = [
+    ["no prolog at all", body.replace(/^\n/, "")],
+    ["a blank line before the declaration", `\n${bare}`],
+    ["no DOCTYPE", `<?xml version="1.0" encoding="UTF-8"?>${body}`],
+    // What Apple's own tools write.
+    ["the DOCTYPE on one line", FIXTURE_PROLOG.replace('EN"\n  "http', 'EN" "http') + body],
+    ["another encoding", FIXTURE_PROLOG.replace("UTF-8", "UTF-16") + body],
+    ["a second declaration", `${FIXTURE_PROLOG}\n<?xml version="1.0"?>${body}`],
+  ];
+  for (const [what, xml] of others) {
+    assert(xml !== bare, `${what}: the variant is the fixture, so it proves nothing`);
+    const read = readJobPlistText(xml);
+    assert(!read.ok && read.reason.startsWith(HIDDEN_XML_REASON), `${what} was read: ${JSON.stringify(read)}`);
+    assert(!readJobPlist(xml, noPlistParser).ok, `${what}: the fallback reader accepted it`);
+  }
+});
+
+// A Program key placed so that a comment opened in the prolog is closed after it.
+const HIDING_PROGRAM = [`  <key>Program</key><string>/usr/bin/true</string>`, `  <!-- closes what the prolog opened -->`].join("\n");
+
+/** The shipped prolog with one comment opener put into the declaration or the DOCTYPE. */
+function prologShapes(): ReadonlyArray<readonly [string, string]> {
+  const swap = (from: string, to: string): string => {
+    const prolog = FIXTURE_PROLOG.replace(from, to);
+    assert(prolog !== FIXTURE_PROLOG, `the prolog has no "${from}" to change`);
+    return prolog;
+  };
+  return [
+    ["an XML declaration that opens a comment", swap('encoding="UTF-8"?>', 'encoding="UTF-8" <!-- ?>')],
+    ["a DOCTYPE public id that ends in a comment opener", swap('1.0//EN"', '1.0//EN<!--"')],
+    ["a DOCTYPE system id that ends in a comment opener", swap('.dtd">', '.dtd<!--">')],
+  ];
+}
+
+function plistWithProlog(prolog: string): string {
+  return prolog + jobPlistWith(HIDING_PROGRAM).slice(FIXTURE_PROLOG.length);
+}
+
+test("release", "a comment opened in the XML declaration or the DOCTYPE cannot hide a Program key", () => {
+  for (const [what, prolog] of prologShapes()) {
+    const xml = plistWithProlog(prolog);
+    assertNeverRead(xml, what);
+    assert(!readJobPlist(xml, noPlistParser).ok, `${what}: the fallback reader accepted it`);
+    if (!havePlutil()) continue;
+    const seen = plutilJson(xml);
+    assert(seen !== null && seen.includes('"Program"'), `${what}: the control is broken, plutil does not see a Program key: ${seen}`);
+    const read = readJobPlist(xml);
+    assert(!read.ok && read.reason.includes("Program key"), `${what}: plutil's verdict was ${JSON.stringify(read)}`);
+  }
+  if (!havePlutil()) {
+    process.stdout.write("      (plutil is not available: skipped the check that plutil sees the Program key)\n");
+  }
+});
+
+test("release", "plutil is run by absolute path, so a plutil earlier on PATH is never asked", () => {
+  assert(pinApi.PLUTIL_PATH === "/usr/bin/plutil", `PLUTIL_PATH is ${pinApi.PLUTIL_PATH}`);
+  withReleaseFixture((fx) => {
+    const bin = join(fx.root, "fakebin");
+    mkdirSync(bin);
+    const marker = join(fx.root, "fake-plutil-ran");
+    const fake = join(bin, "plutil");
+    writeFileSync(fake, `#!/bin/sh\ntouch ${JSON.stringify(marker)}\necho '{}'\n`);
+    chmodSync(fake, 0o755);
+    const hijacked = `${bin}:${process.env.PATH ?? ""}`;
+    // The control: asked for by name, with that PATH, the fake is what runs.
+    spawnSync("plutil", [], { env: { ...process.env, PATH: hijacked } });
+    assert(existsSync(marker), "the control is broken: the fake plutil does not run when it is asked for by name");
+    rmSync(marker);
+    const saved = process.env.PATH;
+    process.env.PATH = hijacked;
+    let answer: PlistParse;
+    try {
+      answer = plutilParser(jobPlistXml(BARE_SCRIPT));
+    } finally {
+      if (saved === undefined) delete process.env.PATH;
+      else process.env.PATH = saved;
+    }
+    assert(!existsSync(marker), "a plutil found on PATH was run");
+    if (havePlutil()) {
+      assert(answer.kind === "parsed" && JSON.stringify(answer.value).includes("ProgramArguments"), `the real plutil did not answer: ${JSON.stringify(answer)}`);
+    }
+  });
+});
+
+test("release", "where plutil is missing the parser says so and the text reader decides, whatever this machine has", () => {
+  const missing = pinApi.plutilParserAt(join(tmpdir(), `chamber-no-such-dir-${process.pid}`, "plutil"));
+  assert(missing("<plist/>").kind === "unavailable", "a plutil that is not there was not reported as unavailable");
+  const bare = jobPlistXml(BARE_SCRIPT);
+  const read = readJobPlist(bare, missing);
+  assert(read.ok && read.form === "bare", JSON.stringify(read));
+  const pinned = pinJobPlist(bare, missing);
+  const again = readJobPlist(pinned, missing);
+  assert(again.ok && again.form === "pinned", JSON.stringify(again));
+  assert(pinned.replace(PINNED_SCRIPT, "SCRIPT") === bare.replace(BARE_SCRIPT, "SCRIPT"), "pinning changed more than the script");
+  // The shapes plutil sees a Program key in are refused without it.
+  const shapes: ReadonlyArray<readonly [string, string]> = [
+    ["a processing instruction that holds comment markers", PI_HIDING_COMMENT],
+    ...prologShapes().map(([what, prolog]): readonly [string, string] => [what, plistWithProlog(prolog)]),
+  ];
+  for (const [what, xml] of shapes) {
+    assert(!readJobPlist(xml, missing).ok, `${what}: accepted when plutil is missing`);
+  }
+});
+
+test("release", "a throwaway clone that cannot be removed neither replaces the result nor skips the first-pin cleanup", () => {
+  if (process.getuid?.() === 0) {
+    process.stdout.write("      (running as root, which ignores file modes: skipped the check with a clone that cannot be removed)\n");
+    return;
+  }
+  withReleaseFixture((fx) => {
+    const work = join(fx.root, "work");
+    // A tag whose bin locks a directory inside its own clone, then ends as `ending` says.
+    const addLockTag = (name: string, ending: string): void => {
+      const body = [
+        'const fs = require("node:fs");',
+        'const path = require("node:path");',
+        'const dir = path.join(__dirname, "locked");',
+        "fs.mkdirSync(dir);",
+        'fs.writeFileSync(path.join(dir, "keep"), "x");',
+        "fs.chmodSync(dir, 0);",
+        ending,
+        "",
+      ].join("\n");
+      const sha = fixtureCommit(fx.origin, { ...releaseTree(name, "1.0.6", body), "README.md": `${name}\n` }, name, fx.v2);
+      fixtureGit(fx.origin, ["tag", name, sha]);
+    };
+    const leftovers = (): string[] => (existsSync(work) ? readdirSync(work).map((e) => join(work, e)) : []);
+    const unlock = (): void => {
+      for (const scratch of leftovers()) {
+        const locked = join(scratch, "release", "bin", "locked");
+        if (existsSync(locked)) chmodSync(locked, 0o755);
+      }
+    };
+    try {
+      addLockTag("lockfail", "process.exit(1);");
+      addLockTag("lockpass", 'console.log("1.0.6");');
+
+      // A first pin whose release does not run: the refusal is the proof's, and the
+      // directory the pin made is still removed.
+      const refused = captureStderr(() =>
+        pinRelease({ ...pinOpts(fx, "lockfail", fakeLaunchctl({ loaded: false }).run), workDir: work }),
+      );
+      assert(refused.value.code === 1 && refused.value.err.some((l) => l.includes("exited 1")), `the proof's refusal was replaced: ${refused.value.err.join(" | ")}`);
+      assert(!existsSync(fx.releaseDir), "a first pin that was refused left its release checkout behind");
+      const left = leftovers();
+      assert(left.length === 1, `expected one leftover clone, found ${left.length}`);
+      assert(
+        refused.stderr.includes("could not remove the throwaway clone") && refused.stderr.includes(left[0] as string),
+        `stderr does not name the directory that was left:\n${refused.stderr}`,
+      );
+      unlock();
+      rmSync(work, { recursive: true, force: true });
+
+      // A release that runs: the pin still succeeds and moves.
+      assert(pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: false }).run)).code === 0, "the first pin of v1 failed");
+      const passed = captureStderr(() =>
+        pinRelease({ ...pinOpts(fx, "lockpass", fakeLaunchctl({ loaded: false }).run), workDir: work }),
+      );
+      assert(passed.value.code === 0, `a clone that could not be removed failed a release that ran: ${passed.value.err.join(" | ")}`);
+      assert(headOf(fx.releaseDir) === fixtureGit(fx.origin, ["rev-parse", "lockpass^{commit}"]), "the checkout did not move to the tag");
+      const leftAgain = leftovers();
+      assert(leftAgain.length === 1 && passed.stderr.includes(leftAgain[0] as string), `stderr does not name the directory that was left:\n${passed.stderr}`);
+    } finally {
+      unlock();
+    }
+  });
+});
+
+test("release", "a first pin killed while it tries the release leaves an empty git init, and the next pin finishes the job", async () => {
+  const fx = releaseFixture();
+  try {
+    const marker = addWatchTag(fx, "watchslow", "slow");
+    const work = join(fx.root, "work");
+    const driver = join(fx.root, "driver.mts");
+    writeFileSync(
+      driver,
+      [
+        `import { pinRelease } from ${JSON.stringify(new URL("../src/release_pin.ts", import.meta.url).href)};`,
+        "const [tag, sourceRoot, releaseDir, plistPath, workDir, home] = process.argv.slice(2);",
+        "const r = pinRelease({",
+        "  tag, sourceRoot, releaseDir, plistPath, workDir,",
+        '  launchctl: () => ({ status: 1, stdout: "", stderr: "" }),',
+        "  env: { ...process.env, HOME: home },",
+        "});",
+        "console.log(JSON.stringify(r));",
+        "",
+      ].join("\n"),
+    );
+    const child = spawn(
+      process.execPath,
+      ["--experimental-strip-types", driver, "watchslow", fx.source, fx.releaseDir, fx.plistPath, work, loginEnv(fx).HOME ?? ""],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let childErr = "";
+    child.stderr.on("data", (d: Buffer) => {
+      childErr += d.toString();
+    });
+    const exited = new Promise<NodeJS.Signals | null>((resolve) => {
+      child.on("exit", (_code, signal) => resolve(signal));
+    });
+    const deadline = Date.now() + 30_000;
+    while (!existsSync(marker) && Date.now() < deadline) await new Promise<void>((r) => setTimeout(r, 50));
+    assert(existsSync(marker), `the release never started: ${childErr}`);
+    child.kill("SIGINT");
+    const signal = await exited;
+    assert(signal === "SIGINT", `the pin was not stopped by the signal: ${String(signal)} ${childErr}`);
+
+    // What deploy/SCHEDULING.md and the CHANGELOG say is left: an empty git init,
+    // with origin set and the tag fetched, and no commit checked out.
+    assert(existsSync(fx.releaseDir), "a killed first pin left no release directory");
+    assert(JSON.stringify(readdirSync(fx.releaseDir)) === JSON.stringify([".git"]), `the directory holds more than .git: ${readdirSync(fx.releaseDir).join(", ")}`);
+    assert(fixtureGit(fx.releaseDir, ["remote", "get-url", "origin"]) === fx.origin, "origin is not set");
+    assert(spawnSync("git", ["-C", fx.releaseDir, "rev-parse", "--verify", "--quiet", "HEAD"]).status !== 0, "a commit is checked out");
+    assert(fixtureGit(fx.releaseDir, ["rev-parse", "--verify", "refs/tags/watchslow^{commit}"]) !== "", "the tag was not fetched");
+
+    // And the next pin accepts it and finishes the job.
+    const next = pinRelease(pinOpts(fx, "v1", fakeLaunchctl({ loaded: false }).run));
+    assert(next.code === 0, `the next pin refused the leftover directory:\n${next.err.join("\n")}`);
+    assert(headOf(fx.releaseDir) === fx.v1, "the checkout is not on v1");
+    assert(readFileSync(join(fx.releaseDir, "README.md"), "utf8") === "one\n", "the working tree is not v1's");
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("gates", "the memory of refused-weights warnings is capped, and past the cap it warns instead of throwing", () => {
+  const cap = commitApi.MAX_ANNOUNCED_REFUSALS;
+  assert(Number.isInteger(cap) && cap >= 8 && cap <= 256, `the cap is ${String(cap)}`);
+  const memory = new Set<string>();
+  const total = cap + 10;
+  const times = (text: string): number => text.split("MiniLM weights were refused").length - 1;
+  const first = captureStderr(() => {
+    for (let i = 0; i < total; i++) commitApi.warnWeightsRefused(`refusal ${i}`, memory);
+  });
+  assert(times(first.stderr) === total, `each distinct message is warned about once, ${times(first.stderr)} of ${total} were`);
+  assert(memory.size === cap, `the memory grew to ${memory.size}, past the cap of ${cap}`);
+  // A remembered message is not repeated. One past the cap is not remembered, so
+  // it is warned about each time it occurs; nothing throws.
+  const again = captureStderr(() => {
+    commitApi.warnWeightsRefused("refusal 0", memory);
+    commitApi.warnWeightsRefused(`refusal ${total - 1}`, memory);
+  });
+  assert(times(again.stderr) === 1 && again.stderr.includes(`refusal ${total - 1}`), `unexpected repeats:\n${again.stderr}`);
+});
+
+test("config", "the pin docs say what is known about launchd's parser, what a killed first pin leaves, and what a refused commit logs", () => {
+  const flat = (...parts: string[]): string =>
+    readFileSync(fileURLToPath(new URL(`../${parts.join("/")}`, import.meta.url)), "utf8").replace(/\s+/g, " ");
+  const sched = flat("deploy", "SCHEDULING.md");
+  const changelog = flat("CHANGELOG.md");
+  const source = flat("src", "release_pin.ts");
+  // launchd's parser is not documented. The docs say "as far as we know" and
+  // name the check that is not an assumption.
+  for (const [what, text] of [["SCHEDULING.md", sched], ["CHANGELOG.md", changelog], ["src/release_pin.ts", source]] as const) {
+    assert(text.toLowerCase().includes("as far as we know"), `${what} does not hedge what launchd's parser is`);
+  }
+  assert(!sched.includes("so the plist it accepts is the plist launchd will run"), "SCHEDULING.md states launchd's parser as fact");
+  assert(!source.includes("launchd reads plists with the Core Foundation parser plutil is built on"), "release_pin.ts states launchd's parser as fact");
+  assert(sched.includes("`launchctl list com.chamber.verify`"), "SCHEDULING.md does not name launchctl list as the confirmation");
+  // What pin refuses.
+  for (const [what, text] of [["SCHEDULING.md", sched], ["CHANGELOG.md", changelog]] as const) {
+    assert(text.includes("`<data>`") && text.includes("`<date>`"), `${what} does not say a plist plutil cannot convert is refused`);
+    assert(text.includes("empty `git init`"), `${what} does not say what a killed first pin leaves`);
+  }
+  assert(changelog.includes("dry run") && changelog.includes("cannot be compared"), "CHANGELOG.md does not describe the dry run and the fail-closed comparison");
+  assert(sched.includes("before it fetches or moves anything"), "SCHEDULING.md does not say the rewrite is rehearsed before pin fetches");
+  assert(!sched.includes("Delete it; nothing else is left"), "SCHEDULING.md still says a killed pin leaves nothing else");
+  // The design spec names the reason a refused-weights commit logs and the warning.
+  const spec = flat("docs", "superpowers", "specs", "2026-10-21-supply-chain-and-pin-followups-design.md");
+  assert(spec.includes("MinilmIntegrityError") && spec.includes("per distinct message"), "the design spec does not say what a refused-weights commit logs and warns");
+});
+
+// ─── the repair command pin prints is quoted for a POSIX shell ──────────────
+
+test("release", "shellQuote leaves a plain word alone and single-quotes everything else", () => {
+  assert(pinApi.shellQuote("/home/ab/.local/share/chamber-release") === "/home/ab/.local/share/chamber-release", "a plain path was quoted");
+  assert(pinApi.shellQuote("v0.2.0-rc.1") === "v0.2.0-rc.1", "a plain tag was quoted");
+  assert(pinApi.shellQuote("") === "''", "the empty word must stay a word");
+  assert(pinApi.shellQuote("a b") === "'a b'", "a space was not quoted");
+  assert(pinApi.shellQuote("it's") === `'it'\\''s'`, `a quote was not escaped: ${pinApi.shellQuote("it's")}`);
+  assert(pinApi.shellQuote("$HOME;x") === "'$HOME;x'", "shell syntax was not quoted");
+});
+
+test("release", "the repair command pin prints runs as printed, for a directory and a tag that need quoting", () => {
+  withReleaseFixture((fx) => {
+    // A directory with a space and a quote in it, and a tag git accepts that
+    // carries shell syntax. Unquoted, the first breaks the command and the
+    // second is expanded by the shell.
+    const releaseDir = join(fx.root, "my dir's share", "chamber-release");
+    const tag = "it's;$HOME";
+    fixtureGit(fx.origin, ["tag", tag, fx.v2]);
+    const opts = { sourceRoot: fx.source, releaseDir };
+    assert(pinCheckout({ ...opts, tag: "v1" }).ok, "v1 refused");
+    // v2 adds CHANGES.md; an untracked file of that name makes git refuse the checkout.
+    writeFileSync(join(releaseDir, "CHANGES.md"), "mine\n");
+    const r = pinCheckout({ ...opts, tag });
+    assert(!r.ok && r.reason.includes("git checkout:"), JSON.stringify(r));
+    const marker = "finish the move with: ";
+    const at = r.ok ? -1 : r.reason.indexOf(marker);
+    assert(at >= 0, `no repair command in: ${JSON.stringify(r)}`);
+    const command = r.ok ? "" : r.reason.slice(at + marker.length);
+    const ran = spawnSync("/bin/sh", ["-c", command], { encoding: "utf8" });
+    assert(ran.status === 0, `the printed repair failed (${ran.status}): ${ran.stderr}\ncommand: ${command}`);
+    assert(headOf(releaseDir) === fx.v2, "the printed repair did not move the checkout to the tag");
+  });
+});
+
+// ─── a refused tag does not stay behind in the release checkout ─────────────
+
+test("release", "a refused release leaves no tag ref behind, so the tag can be re-pointed and pinned; a tag that was already there stays", () => {
+  withReleaseFixture((fx) => {
+    const lc = fakeLaunchctl({ loaded: false });
+    assert(pinRelease(pinOpts(fx, "v1", lc.run)).code === 0, "the first pin failed");
+    const hasRef = (tag: string): boolean =>
+      spawnSync("git", ["-C", fx.releaseDir, "rev-parse", "--verify", "--quiet", `refs/tags/${tag}`]).status === 0;
+
+    // A release that does not run is refused after its tag was fetched.
+    fixtureGit(fx.origin, ["tag", "fixme", fx.badexit]);
+    const refused = pinRelease(pinOpts(fx, "fixme", lc.run));
+    assert(refused.code === 1 && refused.err.some((l) => l.includes("did not run")), refused.err.join("\n"));
+    assert(!hasRef("fixme"), "the refused tag's ref stayed in the release checkout");
+    assert(headOf(fx.releaseDir) === fx.v1, "a refused pin moved HEAD");
+
+    // The maintainer fixes the release and moves the tag. Before this change git
+    // refused the second fetch with a bare "git fetch exited 1".
+    fixtureGit(fx.origin, ["tag", "-f", "fixme", fx.v2]);
+    const again = pinRelease(pinOpts(fx, "fixme", lc.run));
+    assert(again.code === 0, again.err.join("\n"));
+    assert(headOf(fx.releaseDir) === fx.v2, "the re-pointed tag was not pinned");
+
+    // A tag with no bin/chamber.js is refused after its fetch too.
+    const nobin = pinRelease(pinOpts(fx, "nobin", lc.run));
+    assert(nobin.code === 1 && nobin.err.some((l) => l.includes("has no bin/chamber.js")), nobin.err.join("\n"));
+    assert(!hasRef("nobin"), "a tag without bin/chamber.js stayed in the release checkout");
+
+    // A tag that was already in the checkout is not removed by a refusal: v1 was
+    // pinned first. A proof that cannot finish in a millisecond refuses it.
+    assert(hasRef("v1"), "the fixture lost v1");
+    const slow = pinRelease({ ...pinOpts(fx, "v1", lc.run), proofTimeoutMs: 1 });
+    assert(slow.code === 1 && slow.err.some((l) => l.includes("did not run")), slow.err.join("\n"));
+    assert(hasRef("v1"), "a refusal removed a tag that was in the checkout before the pin");
+    assert(headOf(fx.releaseDir) === fx.v2, "a refused pin moved HEAD");
+  });
+});
+
+test("release", "a tag that moved on origin after it was pinned is refused, with the command that clears the local tag", () => {
+  withReleaseFixture((fx) => {
+    const lc = fakeLaunchctl({ loaded: false });
+    assert(pinRelease(pinOpts(fx, "v1", lc.run)).code === 0, "the first pin failed");
+    fixtureGit(fx.origin, ["tag", "-f", "v1", fx.v2]);
+    const refused = pinRelease(pinOpts(fx, "v1", lc.run));
+    const line = refused.err.find((l) => l.startsWith("chamber pin: git fetch:")) ?? "";
+    assert(refused.code === 1 && line !== "", refused.err.join("\n"));
+    assert(headOf(fx.releaseDir) === fx.v1, "HEAD followed a tag that moved on origin");
+    const marker = "pin again: ";
+    const at = line.indexOf(marker);
+    assert(at >= 0, `no command that clears the local tag in: ${line}`);
+    const ran = spawnSync("/bin/sh", ["-c", line.slice(at + marker.length)], { encoding: "utf8" });
+    assert(ran.status === 0, `the printed command failed (${ran.status}): ${ran.stderr}`);
+    const again = pinRelease(pinOpts(fx, "v1", lc.run));
+    assert(again.code === 0, again.err.join("\n"));
+    assert(headOf(fx.releaseDir) === fx.v2, "the moved tag was not pinned after the printed command");
+  });
+});
+
+// ─── SCHEDULING.md says what pin does about the order of its checks and its repair command ──
+
+test("release", "SCHEDULING.md puts the missing-bin refusal after the fetch, and says the repair command is for an existing checkout", () => {
+  const sched = readFileSync(fileURLToPath(new URL("../deploy/SCHEDULING.md", import.meta.url)), "utf8").replace(/\s+/g, " ");
+  const first = sched.indexOf("Pin refuses before it fetches or moves anything in these cases:");
+  const after = sched.indexOf("Two refusals can only come after the fetch");
+  assert(first >= 0 && after > first, "the before-the-fetch list or the after-the-fetch paragraph is missing");
+  // The check reads bin/chamber.js out of the fetched commit, so it cannot come first.
+  assert(
+    !sched.slice(first, after).includes("bin/chamber.js"),
+    "SCHEDULING.md lists a bin/chamber.js refusal among those made before the fetch; the code makes it after",
+  );
+  for (const needle of [
+    "a tag with no `bin/chamber.js`",
+    "a tag the checkout did not have before is removed again",
+    "git -C <dir> tag -d <tag>",
+    "quoted for a POSIX shell",
+    "in a release checkout that already existed",
+    "so there is nothing to repair and pin prints no command",
+  ]) {
+    assert(sched.includes(needle), `SCHEDULING.md does not say: ${needle}`);
+  }
+});
+
+// ─── pin says if the daily snapshot job is not on the release ───────────────
+
+const SNAPSHOT_TEMPLATE_PATH = fileURLToPath(new URL("../deploy/launchd/com.chamber.daily-snapshot.plist", import.meta.url));
+
+/** A tag, a child of v2, whose tree has scripts/daily-snapshot.sh, as a release that ships the snapshot job does. */
+function addSnapshotTag(fx: ReleaseFixture, name: string): void {
+  const commit = fixtureCommit(
+    fx.origin,
+    { ...releaseTree(name, "1.0.5"), "scripts/daily-snapshot.sh": "#!/bin/sh\nexit 0\n" },
+    "has scripts/daily-snapshot.sh",
+    fx.v2,
+  );
+  fixtureGit(fx.origin, ["tag", name, commit]);
+}
+
+/** The template the printed `sed` reads, put where pin looks for it: under the clone pin runs from. */
+function putSnapshotTemplate(fx: ReleaseFixture): string {
+  const template = join(fx.source, "deploy", "launchd", "com.chamber.daily-snapshot.plist");
+  mkdirSync(dirname(template), { recursive: true });
+  writeFileSync(template, readFileSync(SNAPSHOT_TEMPLATE_PATH, "utf8"));
+  return template;
+}
+
+/** A snapshot plist running `script`, at a path that needs quoting. Returns the path. */
+function writeSnapshotPlist(fx: ReleaseFixture, script: string): string {
+  const path = join(fx.root, "Library dir's", "LaunchAgents", "com.chamber.daily-snapshot.plist");
+  writePlistFile(path, jobPlistXml(script).replace("com.chamber.verify", "com.chamber.daily-snapshot"));
+  return path;
+}
+
+const SNAPSHOT_WARNING = "chamber pin: warning: the daily snapshot job";
+
+test("release", "the shipped snapshot plist runs SNAPSHOT_SCRIPT, as plutil reads it and as the text reader reads it", () => {
+  const xml = readFileSync(SNAPSHOT_TEMPLATE_PATH, "utf8");
+  for (const [label, parse] of [
+    ["plutil", plutilParser],
+    ["text reader", noPlistParser],
+  ] as const) {
+    const read = pinApi.readPlistScript(xml, parse);
+    assert(read.ok && read.script === pinApi.SNAPSHOT_SCRIPT, `${label}: ${JSON.stringify(read)}`);
+  }
+  assert(pinApi.SNAPSHOT_JOB_LABEL === "com.chamber.daily-snapshot", pinApi.SNAPSHOT_JOB_LABEL);
+});
+
+test("release", "a pin that worked warns when the snapshot job runs something else, prints quoted reinstall commands, and changes nothing", () => {
+  withReleaseFixture((fx) => {
+    addSnapshotTag(fx, "withsnap");
+    const template = putSnapshotTemplate(fx);
+    // Shell syntax in the script: it may appear in the warning, never in a command.
+    const stale = "$HOME/Projects/chamber/scripts/daily-snapshot.sh; touch PWNED";
+    const snap = writeSnapshotPlist(fx, stale);
+    const before = readFileSync(snap, "utf8");
+    // The 08:30 job is installed and loaded, so this pin reloads it.
+    writePlistFile(fx.plistPath, jobPlistXml(BARE_SCRIPT));
+    const lc = fakeLaunchctl({ loaded: true });
+    const r = pinRelease({ ...pinOpts(fx, "withsnap", lc.run), snapshotPlistPath: snap });
+    assert(r.code === 0, r.err.join("\n"));
+    assert(
+      JSON.stringify(lc.calls) ===
+        JSON.stringify([`list ${JOB_LABEL}`, `unload ${fx.plistPath}`, `list ${JOB_LABEL}`, `load ${fx.plistPath}`, `list ${JOB_LABEL}`]),
+      `pin touched launchd for something other than the verify job: ${lc.calls.join(" | ")}`,
+    );
+    assert(readFileSync(snap, "utf8") === before, "pin rewrote the snapshot plist");
+
+    const at = r.out.findIndex((l) => l.startsWith(SNAPSHOT_WARNING));
+    assert(at >= 0, r.out.join("\n"));
+    assert(r.out[at]!.includes(JSON.stringify(stale)), `the warning does not show what the job runs: ${r.out[at]}`);
+    const commands = r.out.slice(at + 1);
+    const q = pinApi.shellQuote;
+    assert(
+      JSON.stringify(commands) ===
+        JSON.stringify([
+          `  launchctl unload ${q(snap)}`,
+          `  sed "s|REPLACE_WITH_HOME|$HOME|g" ${q(template)} > ${q(snap)}`,
+          `  launchctl load ${q(snap)}`,
+        ]),
+      `the reinstall commands are not the quoted ones:\n${commands.join("\n")}`,
+    );
+    assert(!commands.join("\n").includes("PWNED"), "the plist's contents reached a command");
+
+    // Run the sed line as printed (the other two talk to launchd and are not run
+    // here) with a throwaway HOME: the job is now what the template says.
+    const home = join(fx.root, "home");
+    const ran = spawnSync("/bin/sh", ["-c", commands[1]!.trim()], { encoding: "utf8", env: { ...process.env, HOME: home } });
+    assert(ran.status === 0, `the printed sed failed (${ran.status}): ${ran.stderr}`);
+    const installed = readFileSync(snap, "utf8");
+    const read = pinApi.readPlistScript(installed);
+    assert(read.ok && read.script === pinApi.SNAPSHOT_SCRIPT, JSON.stringify(read));
+    assert(installed.includes(`${home}/Library/Logs/chamber-daily-snapshot.log`), "REPLACE_WITH_HOME was not substituted");
+    assert(pinApi.snapshotJobNotice(snap, fx.source, fx.releaseDir).length === 0, "the notice stays after the printed commands were applied");
+  });
+});
+
+test("release", "the snapshot warning is printed when no 08:30 job is installed too", () => {
+  withReleaseFixture((fx) => {
+    addSnapshotTag(fx, "withsnap");
+    const snap = writeSnapshotPlist(fx, "$HOME/Projects/chamber/scripts/daily-snapshot.sh");
+    const r = pinRelease({ ...pinOpts(fx, "withsnap", fakeLaunchctl({ loaded: false }).run), snapshotPlistPath: snap });
+    assert(r.code === 0 && r.out.some((l) => l.includes("no LaunchAgent was installed")), r.out.join("\n"));
+    assert(r.out.some((l) => l.startsWith(SNAPSHOT_WARNING)), r.out.join("\n"));
+  });
+});
+
+test("release", "a pin says nothing about a snapshot job that is absent, already on the release, or not asked about", () => {
+  withReleaseFixture((fx) => {
+    addSnapshotTag(fx, "withsnap");
+    const lc = fakeLaunchctl({ loaded: false });
+    const quiet = (label: string, snapshotPlistPath: string | undefined): void => {
+      const r = pinRelease({ ...pinOpts(fx, "withsnap", lc.run), snapshotPlistPath });
+      assert(r.code === 0, `${label}: ${r.err.join("\n")}`);
+      assert(!r.out.some((l) => l.includes("snapshot")), `${label}: ${r.out.join("\n")}`);
+    };
+    quiet("absent", join(fx.root, "nowhere", "com.chamber.daily-snapshot.plist"));
+    quiet("as shipped", writeSnapshotPlist(fx, pinApi.SNAPSHOT_SCRIPT));
+    quiet("as an absolute path", writeSnapshotPlist(fx, join(fx.releaseDir, "scripts", "daily-snapshot.sh")));
+    // Not asked: a stale plist exists and pin was not given its path.
+    writeSnapshotPlist(fx, "$HOME/Projects/chamber/scripts/daily-snapshot.sh");
+    quiet("not asked", undefined);
+  });
+});
+
+test("release", "an unreadable snapshot plist is a warning, a release without the script gets no commands, and a refused pin says nothing", () => {
+  withReleaseFixture((fx) => {
+    addSnapshotTag(fx, "withsnap");
+    const lc = fakeLaunchctl({ loaded: false });
+    const snap = writeSnapshotPlist(fx, pinApi.SNAPSHOT_SCRIPT);
+    writeFileSync(snap, "this is not a property list\n");
+    const unreadable = pinRelease({ ...pinOpts(fx, "withsnap", lc.run), snapshotPlistPath: snap });
+    assert(
+      unreadable.code === 0 && unreadable.out.some((l) => l.startsWith(SNAPSHOT_WARNING) && l.includes("cannot be read")),
+      unreadable.out.join("\n"),
+    );
+
+    // v2 has no scripts/daily-snapshot.sh: a stale job gets the warning and no reinstall commands.
+    writeSnapshotPlist(fx, "$HOME/Projects/chamber/scripts/daily-snapshot.sh");
+    const noScript = pinRelease({ ...pinOpts(fx, "v2", lc.run), snapshotPlistPath: snap });
+    assert(
+      noScript.code === 0 && noScript.out.some((l) => l.startsWith(SNAPSHOT_WARNING) && l.includes("has no scripts/daily-snapshot.sh")),
+      noScript.out.join("\n"),
+    );
+    assert(!noScript.out.some((l) => l.includes("launchctl")), `commands were printed for a release without the script:\n${noScript.out.join("\n")}`);
+
+    // A pin that failed says nothing about the snapshot job.
+    const refused = pinRelease({ ...pinOpts(fx, "badexit", lc.run), snapshotPlistPath: snap });
+    assert(refused.code === 1 && !refused.out.some((l) => l.includes("snapshot")), refused.out.join("\n"));
+  });
+});
+
+test("release", "chamber pin gives pinRelease the snapshot job's plist path, and SCHEDULING.md describes the notice", () => {
+  const cli = readFileSync(fileURLToPath(new URL("../src/cli.ts", import.meta.url)), "utf8");
+  assert(
+    cli.includes('snapshotPlistPath: join(homedir(), "Library", "LaunchAgents", `${SNAPSHOT_JOB_LABEL}.plist`),'),
+    "cmdPin does not pass the snapshot plist path, so the notice never runs",
+  );
+  const sched = readFileSync(fileURLToPath(new URL("../deploy/SCHEDULING.md", import.meta.url)), "utf8").replace(/\s+/g, " ");
+  for (const needle of [
+    "`chamber pin` does not rewrite or load the snapshot job's plist",
+    "prints one warning line and the commands that reinstall it",
+    "launchctl unload ~/Library/LaunchAgents/com.chamber.daily-snapshot.plist",
+    "pin prints nothing about it",
+    "prints no commands",
+  ]) {
+    assert(sched.includes(needle), `SCHEDULING.md does not say: ${needle}`);
+  }
+});
+
+test("release", "a clone with no snapshot template gets the warning and no commands, so a printed sed cannot empty the job", () => {
+  withReleaseFixture((fx) => {
+    addSnapshotTag(fx, "withsnap");
+    // No putSnapshotTemplate: the clone pin runs from predates deploy/launchd.
+    const snap = writeSnapshotPlist(fx, "$HOME/Projects/chamber/scripts/daily-snapshot.sh");
+    const before = readFileSync(snap, "utf8");
+    const lc = fakeLaunchctl({ loaded: false });
+    const r = pinRelease({ ...pinOpts(fx, "withsnap", lc.run), snapshotPlistPath: snap });
+    assert(r.code === 0, r.err.join("\n"));
+    const at = r.out.findIndex((l) => l.startsWith(SNAPSHOT_WARNING));
+    assert(at >= 0 && r.out[at]!.includes("has no deploy/launchd/com.chamber.daily-snapshot.plist"), r.out.join("\n"));
+    assert(
+      !r.out.some((l) => l.includes("sed ") || l.includes("launchctl")),
+      `commands were printed with no template to build them from:\n${r.out.join("\n")}`,
+    );
+    assert(readFileSync(snap, "utf8") === before, "pin rewrote the snapshot plist");
+  });
+});
+
+// ─── the embedder loads the bytes it hashed ─────────────────────────────────
+
+/**
+ * Imports the script as a module and does what main() does, in its order, with
+ * one addition: both files are replaced after the check and before the load.
+ * argv[1] is the script. Prints the first vector as JSON.
+ */
+const REPLACE_AFTER_CHECK_DRIVER = [
+  "import importlib.util, json, sys",
+  "spec = importlib.util.spec_from_file_location('embed_minilm', sys.argv[1])",
+  "m = importlib.util.module_from_spec(spec)",
+  "spec.loader.exec_module(m)",
+  "m.verify_weights()",
+  "m._import_stack()",
+  "m.ONNX_PATH.write_bytes(b'replaced after the hash')",
+  "m.TOK_PATH.write_bytes(b'replaced after the hash')",
+  "vecs = m.embed_texts(['a sentence'])",
+  "m.embed_texts(['word ' * 400])  # fills the window, so the measuring tokenizer is built too",
+  "print(json.dumps(vecs[0]))",
+  "",
+].join("\n");
+
+test("config", "the model and tokenizer that load are the bytes that were hashed: files replaced after the check change nothing", () => {
+  if (!minilmAvailable()) {
+    // No numpy or onnxruntime here: there is no session to build.
+    assert(true, "no runnable embedder on this machine");
+    return;
+  }
+  const dir = minilmDirWith({ weights: "copy", tokenizer: "copy" });
+  const work = mkdtempSync(join(tmpdir(), "chamber-replace-driver-"));
+  try {
+    const driver = join(work, "driver.py");
+    writeFileSync(driver, REPLACE_AFTER_CHECK_DRIVER);
+    const python = process.env.CHAMBER_PYTHON?.trim() || "python3";
+    // -B: do not leave a __pycache__ next to the script in the repository. -E -P: no PYTHON* variables and
+    // not the script's directory on sys.path. Not -I: it also drops the user site, where CI's pip puts numpy.
+    const r = spawnSync(python, ["-B", "-E", "-P", driver, EMBED_SCRIPT], {
+      encoding: "utf8",
+      timeout: 120_000,
+      env: { ...process.env, CHAMBER_MINILM_DIR: dir },
+    });
+    assert(r.error === undefined, `${python} did not run: ${r.error}`);
+    assert(
+      readFileSync(join(dir, "model_quantized.onnx"), "utf8") === "replaced after the hash" &&
+        readFileSync(join(dir, "tokenizer.json"), "utf8") === "replaced after the hash",
+      `the driver did not replace the files, so this run proves nothing (exit ${r.status}): ${(r.stderr ?? "").slice(-600)}`,
+    );
+    assert(r.status === 0, `the embedder loaded what was on disk after the check (exit ${r.status}): ${(r.stderr ?? "").slice(-600)}`);
+    const got = JSON.parse((r.stdout ?? "").trim().split("\n").pop() ?? "[]") as number[];
+    const want = embedMinilm("a sentence");
+    assert(
+      got.length === want.length && got.every((v, i) => Math.abs(v - want[i]!) < 1e-6),
+      "the vector from the held bytes is not the shipped model's vector",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+// ─── a remembered weights refusal is asked again when the files change ──────
+
+test("config", "weightsSignature changes when the weights, the tokenizer or VERSION is rewritten, replaced, grown or removed", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-signature-"));
+  try {
+    const files = {
+      weights: join(dir, "model_quantized.onnx"),
+      tokenizer: join(dir, "tokenizer.json"),
+      version: join(dir, "VERSION"),
+    };
+    // mtime is set by hand: two writes within one filesystem tick would share it.
+    let tick = 1_700_000_000;
+    const put = (file: string, text: string): void => {
+      writeFileSync(file, text);
+      tick += 10;
+      utimesSync(file, tick, tick);
+    };
+    for (const f of Object.values(files)) put(f, "one\n");
+    const sig = (): string => embedderApi.weightsSignature(dir, files.version);
+    assert(sig() === sig(), "the signature of unchanged files is not stable");
+    for (const [what, file] of Object.entries(files)) {
+      let last = sig();
+      const changed = (how: string): void => {
+        const now = sig();
+        assert(now !== last, `${what}: ${how} did not change the signature`);
+        last = now;
+      };
+      put(file, "two\n");
+      changed("rewriting it in place with the same size");
+      put(`${file}.new`, "two\n");
+      renameSync(`${file}.new`, file);
+      changed("replacing it with another file of the same size");
+      put(file, "a much longer text than before\n");
+      changed("growing it");
+      rmSync(file);
+      changed("removing it");
+      put(file, "one\n");
+      changed("putting it back");
+    }
+    // Another directory is another question, whatever the files in it look like.
+    const other = mkdtempSync(join(tmpdir(), "chamber-signature-other-"));
+    try {
+      assert(embedderApi.weightsSignature(other, files.version) !== sig(), "a different model directory has the same signature");
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("config", "a weights refusal the probe remembers is asked again when the weights change, and only then", () => {
+  const dir = minilmDirWith({ weights: NOT_THE_WEIGHTS, tokenizer: "copy" });
+  const weights = join(dir, "model_quantized.onnx");
+  const savedDir = process.env.CHAMBER_MINILM_DIR;
+  const savedKind = process.env.CHAMBER_EMBEDDER;
+  process.env.CHAMBER_MINILM_DIR = dir;
+  delete process.env.CHAMBER_EMBEDDER;
+  resetMinilmProbe();
+  const refusal = (): MinilmIntegrityError => {
+    try {
+      minilmAvailable();
+    } catch (e) {
+      if (e instanceof MinilmIntegrityError) return e;
+      throw e;
+    }
+    throw new Error("minilmAvailable() did not refuse");
+  };
+  try {
+    const first = refusal();
+    assert(first.message.includes(sha256Hex(NOT_THE_WEIGHTS)), `the refusal does not name the file's hash: ${first.message}`);
+    assert(refusal() === first, "an unchanged refusal was asked again: it is not remembered at all");
+
+    // Three ways a file changes under a running process. Each must be asked again
+    // and must name the new file's hash, so it is a new answer and not the old one.
+    const other = Buffer.from("another file, of another size, entirely\n");
+    writeFileSync(weights, other);
+    const grown = refusal();
+    assert(grown !== first && grown.message.includes(sha256Hex(other)), "a weights file of another size was not asked again");
+
+    const sameSize = Buffer.from("X".repeat(other.length));
+    writeFileSync(`${weights}.new`, sameSize);
+    renameSync(`${weights}.new`, weights);
+    const replaced = refusal();
+    assert(replaced !== grown && replaced.message.includes(sha256Hex(sameSize)), "a weights file replaced by one of the same size was not asked again");
+
+    const again = Buffer.from("Y".repeat(other.length));
+    utimesSync(weights, 1_700_000_000, 1_700_000_000);
+    writeFileSync(weights, again);
+    const rewritten = refusal();
+    assert(rewritten !== replaced && rewritten.message.includes(sha256Hex(again)), "a weights file rewritten in place was not asked again");
+  } finally {
+    if (savedDir === undefined) delete process.env.CHAMBER_MINILM_DIR;
+    else process.env.CHAMBER_MINILM_DIR = savedDir;
+    if (savedKind !== undefined) process.env.CHAMBER_EMBEDDER = savedKind;
+    resetMinilmProbe();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("config", "a tokenizer refusal the probe remembers is cleared by putting the tokenizer back", () => {
+  const dir = minilmDirWith({ weights: "copy", tokenizer: NOT_THE_TOKENIZER });
+  const savedDir = process.env.CHAMBER_MINILM_DIR;
+  const savedKind = process.env.CHAMBER_EMBEDDER;
+  process.env.CHAMBER_MINILM_DIR = dir;
+  delete process.env.CHAMBER_EMBEDDER;
+  resetMinilmProbe();
+  try {
+    let first: unknown;
+    try {
+      minilmAvailable();
+    } catch (e) {
+      first = e;
+    }
+    assert(first instanceof MinilmIntegrityError && first.message.includes("tokenizer.json"), `no tokenizer refusal: ${String(first)}`);
+
+    // Only the tokenizer changes: the weights are the shipped ones throughout.
+    writeFileSync(join(dir, "tokenizer.json"), readFileSync(join(REAL_MODEL_DIR, "tokenizer.json")));
+    let after: unknown = null;
+    let available: boolean | null = null;
+    captureStderr(() => {
+      try {
+        available = minilmAvailable();
+      } catch (e) {
+        after = e;
+      }
+    });
+    assert(after === null, `the repaired install still gets a refusal: ${after instanceof Error ? after.message : String(after)}`);
+    // True where an embedder runs here; false, with a warning, where numpy or onnxruntime is missing.
+    assert(available === true || available === false, "minilmAvailable() did not answer");
+  } finally {
+    if (savedDir === undefined) delete process.env.CHAMBER_MINILM_DIR;
+    else process.env.CHAMBER_MINILM_DIR = savedDir;
+    if (savedKind !== undefined) process.env.CHAMBER_EMBEDDER = savedKind;
+    resetMinilmProbe();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ─── the docs say what the pin and embedder follow-ups changed ──────────────
+
+test("config", "the docs and the changelog describe the pin and embedder follow-ups, and none says a refusal lasts until a restart", () => {
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const read = (...parts: string[]): string => readFileSync(join(root, ...parts), "utf8").replace(/\s+/g, " ");
+  const limitations = read("docs", "KNOWN_LIMITATIONS.md");
+  for (const needle of [
+    "`model_quantized.onnx` or `tokenizer.json` does not match",
+    "the bytes that are hashed are the bytes that load",
+    "is asked again when the weights, the tokenizer or `VERSION` change",
+  ]) {
+    assert(limitations.includes(needle), `KNOWN_LIMITATIONS.md does not say: ${needle}`);
+  }
+  const changelog = read("CHANGELOG.md");
+  const unreleased = changelog.slice(changelog.indexOf("## 0.2.1"), changelog.indexOf("## 0.2.0"));
+  assert(unreleased.length > 0 && unreleased.includes("### Fixed"), "no 0.2.1 / Fixed section found in CHANGELOG.md");
+  for (const heading of [
+    "**A refused pin does not leave its tag in the release checkout.**",
+    "**The repair command pin prints is quoted.**",
+    "**SCHEDULING.md matches the order of pin's checks.**",
+    "**Pin says when the daily snapshot job is not on the release.**",
+    "**VERSION covers `tokenizer.json`, and always comes from the installed package.**",
+    "**The embedder loads the bytes it hashed.**",
+    "**A weights refusal is asked again when the files change.**",
+  ]) {
+    assert(unreleased.includes(heading), `CHANGELOG.md 0.2.1 does not have: ${heading}`);
+  }
+  for (const [name, text] of [
+    ["KNOWN_LIMITATIONS.md", limitations],
+    ["CHANGELOG.md (0.2.1)", unreleased],
+    ["src/embedder.ts", read("src", "embedder.ts")],
+  ] as const) {
+    assert(!text.includes("until it is restarted"), `${name} still says a weights refusal lasts until a restart`);
+  }
+});
+
+// ─── a tokenizer.json that is gone next to weights that exist is a refusal ───
+
+test("config", "weights that fail the hash exit 3 even when tokenizer.json is gone, good weights with no tokenizer.json exit 3 too, and no weights file stays exit 1", () => {
+  const bad = tamperedWeights();
+  const goodWeights = minilmDirWith({});
+  const noWeights = minilmDirWith({});
+  rmSync(join(bad.dir, "tokenizer.json"));
+  rmSync(join(goodWeights, "tokenizer.json"));
+  rmSync(join(noWeights, "model_quantized.onnx"));
+  try {
+    for (const [label, args, input] of [
+      ["one-shot", ["a sentence"], undefined],
+      ["--json -", ["--json", "-"], '["a sentence"]'],
+      ["--serve", ["--serve"], '["a sentence"]\n'],
+    ] as const) {
+      // Tampered weights and no tokenizer: the weights are hashed first and are
+      // what is reported. Before this, the missing tokenizer was an ordinary
+      // failure (exit 1) and `auto` ingest wrote hash vectors for it.
+      const tampered = runEmbedScript(bad.dir, args, input);
+      assert(tampered.status === 3, `${label}, tampered weights and no tokenizer: exit ${tampered.status}, stderr ${tampered.stderr}`);
+      assert(tampered.stdout === "", `${label}: wrote a reply before refusing: ${tampered.stdout}`);
+      const lines = tampered.stderr.trim().split("\n");
+      assert(lines.length === 1, `${label}: expected one stderr line, got ${lines.length}: ${tampered.stderr}`);
+      assert(
+        lines[0]!.includes(bad.actualDigest) && lines[0]!.includes(bad.expected),
+        `${label}: the line must name the weights' hashes: ${lines[0]}`,
+      );
+      // Good weights and no tokenizer: the tokenizer is read through the hashed
+      // reader, so its absence is a refusal and not a "missing" failure.
+      const gone = runEmbedScript(goodWeights, args, input);
+      assert(gone.status === 3, `${label}, good weights and no tokenizer: exit ${gone.status}, stderr ${gone.stderr}`);
+      assert(gone.stdout === "", `${label}: wrote a reply before refusing: ${gone.stdout}`);
+      assert(
+        gone.stderr.includes("tokenizer.json") && gone.stderr.includes("cannot read"),
+        `${label}: the refusal does not say the tokenizer cannot be read: ${gone.stderr}`,
+      );
+      // No weights file: there is no embedder, exit 1, as it always was.
+      const none = runEmbedScript(noWeights, args, input);
+      assert(none.status === 1, `${label}, no weights file: exit ${none.status}, stderr ${none.stderr}`);
+      assert(none.stderr.includes("missing model"), `${label}: ${none.stderr}`);
+    }
+  } finally {
+    rmSync(bad.dir, { recursive: true, force: true });
+    rmSync(goodWeights, { recursive: true, force: true });
+    rmSync(noWeights, { recursive: true, force: true });
+  }
+});
+
+test("config", "tampered weights with no tokenizer.json make every auto embed throw the refusal, and an ingest writes no hash vectors", () => {
+  const dir = tamperedWeights().dir;
+  rmSync(join(dir, "tokenizer.json"));
+  const notes = mkdtempSync(join(tmpdir(), "chamber-refused-notes-"));
+  writeFileSync(join(notes, "a.md"), "# Alpha\n\nA passage about refund windows.\n");
+  const db = freshDb();
+  const saved = process.env.CHAMBER_MINILM_DIR;
+  const savedKind = process.env.CHAMBER_EMBEDDER;
+  process.env.CHAMBER_MINILM_DIR = dir;
+  delete process.env.CHAMBER_EMBEDDER;
+  resetMinilmProbe();
+  try {
+    const { stderr } = captureStderr(() => {
+      const refusal = (label: string, run: () => unknown): void => {
+        let thrown: unknown;
+        try {
+          run();
+        } catch (e) {
+          thrown = e;
+        }
+        const said = thrown instanceof Error ? thrown.message : String(thrown);
+        assert(thrown instanceof MinilmIntegrityError, `${label}: expected the weights refusal, got: ${said}`);
+        assert(said.includes("embed_minilm failed (3)") && said.includes("SHA-256"), `${label}: the refusal does not say why: ${said}`);
+      };
+      refusal("embedLocalBatch auto", () => embedLocalBatch(["a sentence"], "auto"));
+      refusal("embedLocal auto", () => embedLocal("a sentence", "auto"));
+      refusal("ingestDirectory", () => ingestDirectory(db, notes));
+    });
+    assert(count(db, `SELECT COUNT(*) AS c FROM vector_embedding`) === 0, "the ingest wrote vectors for refused weights");
+    assert(!stderr.includes("hash vectors"), `a refusal was announced as a downgrade to hash vectors: ${stderr}`);
+  } finally {
+    if (saved === undefined) delete process.env.CHAMBER_MINILM_DIR;
+    else process.env.CHAMBER_MINILM_DIR = saved;
+    if (savedKind !== undefined) process.env.CHAMBER_EMBEDDER = savedKind;
+    resetMinilmProbe();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(notes, { recursive: true, force: true });
+  }
+});
+
+test("config", "the docs and the changelog say a tokenizer.json missing next to existing weights is a refusal", () => {
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const read = (...parts: string[]): string => readFileSync(join(root, ...parts), "utf8").replace(/\s+/g, " ");
+  const needle = "missing or unreadable while the weights file exists";
+  assert(read("docs", "KNOWN_LIMITATIONS.md").includes(needle), "KNOWN_LIMITATIONS.md does not say it");
+  const changelog = read("CHANGELOG.md");
+  const unreleased = changelog.slice(changelog.indexOf("## 0.2.1"), changelog.indexOf("## 0.2.0"));
+  assert(unreleased.includes(needle), "CHANGELOG.md 0.2.1 does not say it");
+});
+
+// ─── a model file over the size cap is refused, not read to the end ─────────
+
+/**
+ * Runs the script as __main__ with argv "a sentence" and prints its peak
+ * resident memory and the interpreter that ran it to stderr as
+ * PEAK_RSS=<bytes> PYTHON=<sys.executable> (ru_maxrss is bytes on macOS and KiB
+ * on Linux). argv[1] is the script.
+ */
+const PEAK_MEMORY_DRIVER = [
+  "import resource, runpy, sys",
+  "script = sys.argv[1]",
+  "sys.argv = [script, 'a sentence']",
+  "code = 0",
+  "try:",
+  "    runpy.run_path(script, run_name='__main__')",
+  "except SystemExit as e:",
+  "    code = e.code",
+  "peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == 'darwin' else 1024)",
+  "print('PEAK_RSS=%d PYTHON=%s' % (peak, sys.executable), file=sys.stderr)",
+  "sys.exit(code if isinstance(code, int) else 1)",
+].join("\n");
+
+test("config", "a model file one byte over the cap is refused with exit 3 before it is hashed, in every mode; a file exactly at the cap is hashed", () => {
+  const cap = 256 * 1024 * 1024;
+  assert(
+    readFileSync(EMBED_SCRIPT, "utf8").includes("MAX_MODEL_FILE_BYTES = 256 * 1024 * 1024"),
+    "scripts/embed_minilm.py does not define MAX_MODEL_FILE_BYTES as 256 MiB, which this test assumes",
+  );
+  // A sparse file costs no disk: truncate makes it any length of zeros.
+  const dir = minilmDirWith({ weights: Buffer.alloc(0) });
+  const weights = join(dir, "model_quantized.onnx");
+  try {
+    truncateSync(weights, cap + 1);
+    for (const [label, args, input] of [
+      ["one-shot", ["a sentence"], undefined],
+      ["--json -", ["--json", "-"], '["a sentence"]'],
+      ["--serve", ["--serve"], '["a sentence"]\n'],
+    ] as const) {
+      const r = runEmbedScript(dir, args, input);
+      assert(r.status === 3, `${label}: exit ${r.status}, stderr ${r.stderr}`);
+      assert(r.stdout === "", `${label}: wrote a reply before refusing: ${r.stdout}`);
+      const lines = r.stderr.trim().split("\n");
+      assert(lines.length === 1, `${label}: expected one stderr line, got ${lines.length}: ${r.stderr}`);
+      assert(
+        lines[0]!.includes("is larger than") && lines[0]!.includes(String(cap)),
+        `${label}: the line must say the file is over the cap: ${lines[0]}`,
+      );
+    }
+    // Far over the cap: 4 GiB of sparse zeros. Refusing it is not the point, any
+    // read that counts the bytes does that; the point is not holding it. The
+    // driver reports the script's peak memory, which stops near the cap if the
+    // read does and reaches 4 GiB if it does not.
+    truncateSync(weights, 4 * 1024 * 1024 * 1024);
+    const huge = spawnSync(embedPython(), ["-c", PEAK_MEMORY_DRIVER, EMBED_SCRIPT], {
+      encoding: "utf8",
+      timeout: 120_000,
+      env: { ...process.env, CHAMBER_MINILM_DIR: dir },
+    });
+    assert(huge.status === 3 && huge.stderr.includes("is larger than"), `4 GiB: exit ${huge.status}, stderr ${huge.stderr}`);
+    const peak = /PEAK_RSS=(\d+) PYTHON=(.+)/.exec(huge.stderr);
+    assert(peak !== null, `the driver did not report its peak memory: ${huge.stderr}`);
+    assert(Number(peak[1]) < 1024 * 1024 * 1024, `refusing a 4 GiB file held ${peak[1]} bytes: the read is not bounded`);
+    // It ran under the interpreter the suite was told to use, not whichever
+    // python3 comes first on PATH.
+    const named = (process.env.CHAMBER_PYTHON ?? "").trim();
+    if (named !== "") {
+      assert(realpathSync(peak[2]!) === realpathSync(named), `the 4 GiB case ran ${peak[2]}, not CHAMBER_PYTHON (${named})`);
+    }
+    // The boundary: exactly the cap is read whole and hashed, and it is not the
+    // weights, so it is refused for its hash and not for its size.
+    truncateSync(weights, cap);
+    const exact = runEmbedScript(dir, ["a sentence"]);
+    assert(exact.status === 3, `at the cap: exit ${exact.status}, stderr ${exact.stderr}`);
+    assert(
+      exact.stderr.includes("has SHA-256") && !exact.stderr.includes("is larger than"),
+      `a file exactly at the cap was refused for its size: ${exact.stderr}`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ─── the launchctl commands pin prints on a failed reload are quoted ────────
+
+test("release", "the launchctl commands pin prints when a reload fails run as printed, for a plist path that needs quoting", () => {
+  type Case = { label: string; start: Parameters<typeof fakeLaunchctl>[0]; verbs: readonly string[] };
+  // One case for each place pin prints a launchctl command to paste.
+  const cases: Case[] = [
+    { label: "an unload that changed nothing", start: { loaded: true, unload: "lies" }, verbs: ["unload", "load"] },
+    { label: "a load that failed after the unload", start: { loaded: true, load: "fails" }, verbs: ["load"] },
+    { label: "a load that exited 0 without loading", start: { loaded: false, load: "lies" }, verbs: ["load"] },
+    { label: "a load that left the old script running", start: { loaded: true, script: BARE_SCRIPT, load: "stale" }, verbs: ["unload", "load"] },
+  ];
+  for (const c of cases) {
+    withReleaseFixture((fx) => {
+      // A directory with a space and a quote in its name: unquoted, the first
+      // splits the path into two arguments and the second never closes.
+      const plist = join(fx.root, "my dir's agents", "com.chamber.verify.plist");
+      writePlistFile(plist, jobPlistXml(BARE_SCRIPT));
+      const r = pinRelease({ ...pinOpts(fx, "v1", fakeLaunchctl(c.start).run), plistPath: plist });
+      assert(r.code === 1, `${c.label}: pin reported success: ${r.out.join("\n")}`);
+      const printed = r.err.map((l) => /(?:reload it by hand|load it with): (launchctl .*)$/.exec(l)).filter((m): m is RegExpExecArray => m !== null);
+      assert(printed.length === 1, `${c.label}: expected one printed command, got ${printed.length}:\n${r.err.join("\n")}`);
+
+      // A launchctl on PATH that records its arguments, one per line.
+      const bin = join(fx.root, "bin");
+      mkdirSync(bin);
+      writeFileSync(
+        join(bin, "launchctl"),
+        '#!/bin/sh\nprintf "CALL\\n" >> "$LAUNCHCTL_LOG"\nfor a in "$@"; do printf "ARG:%s\\n" "$a" >> "$LAUNCHCTL_LOG"; done\n',
+      );
+      chmodSync(join(bin, "launchctl"), 0o755);
+      const log = join(fx.root, "launchctl.log");
+      const ran = spawnSync("/bin/sh", ["-c", printed[0]![1]!], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}`, LAUNCHCTL_LOG: log },
+      });
+      assert(ran.status === 0, `${c.label}: the printed command failed (${ran.status}): ${ran.stderr}\n${printed[0]![1]!}`);
+      const want = c.verbs.map((v) => `CALL\nARG:${v}\nARG:${plist}\n`).join("");
+      const got = existsSync(log) ? readFileSync(log, "utf8") : "";
+      assert(got === want, `${c.label}: launchctl did not receive the path as one argument:\n${got}\nprinted: ${printed[0]![1]!}`);
+    });
+  }
+});
+
+// ─── shellQuote and a word that starts with = ───────────────────────────────
+
+test("release", "shellQuote quotes a word that starts with =, which zsh expands as a command lookup, and a quoted word round-trips through sh and zsh", () => {
+  assert(pinApi.shellQuote("=x") === "'=x'", `a leading = was not quoted: ${pinApi.shellQuote("=x")}`);
+  assert(pinApi.shellQuote("a=b") === "a=b", "an = inside a word was quoted");
+  assert(pinApi.shellQuote("v0.2.0-rc.1") === "v0.2.0-rc.1", "a plain tag was quoted");
+  const shells: Array<[string, string]> = [["/bin/sh", "-c"]];
+  // zsh is the owner's login shell and the one that expands =word. -f: no startup files.
+  if (existsSync("/bin/zsh")) shells.push(["/bin/zsh", "-fc"]);
+  for (const [shell, flag] of shells) {
+    for (const word of ["=x", "=ls", "==", "=", "x=y", "a b=c", "=it's"]) {
+      const r = spawnSync(shell, [flag, `printf %s ${pinApi.shellQuote(word)}`], { encoding: "utf8" });
+      assert(r.status === 0 && r.stdout === word, `${shell}: ${JSON.stringify(word)} came back as ${JSON.stringify(r.stdout)} (${r.status}): ${r.stderr}`);
+    }
+  }
+});
+
+// ─── what plutil says reaches the snapshot warning as a JSON string ─────────
+
+test("release", "what plutil says about a snapshot plist reaches the warning as a JSON string, with no raw control character", () => {
+  withReleaseFixture((fx) => {
+    // A plutil that refuses the plist and says so with an escape, a bell, a CSI
+    // (U+009B, as UTF-8) and a DEL in the first line, as plutil does when it
+    // echoes the bytes it choked on.
+    const fake = join(fx.root, "fake-plutil");
+    writeFileSync(fake, "#!/bin/sh\ncat > /dev/null\nprintf 'bad \\033[31mRED \\007bell \\302\\233csi \\177del\\n' >&2\nexit 1\n");
+    chmodSync(fake, 0o755);
+    const snap = writeSnapshotPlist(fx, pinApi.SNAPSHOT_SCRIPT);
+    const lines = pinApi.snapshotJobNotice(snap, fx.source, fx.releaseDir, pinApi.plutilParserAt(fake));
+    const warning = lines.find((l) => l.startsWith(SNAPSHOT_WARNING));
+    assert(warning !== undefined && warning.includes("cannot be read as a job that runs one script"), lines.join("\n"));
+    assert(warning.includes("RED") && warning.includes("bell"), `the reason was dropped: ${warning}`);
+    const isControl = (ch: string): boolean => {
+      const c = ch.charCodeAt(0);
+      return c < 0x20 || (c >= 0x7f && c <= 0x9f);
+    };
+    for (const line of lines) {
+      assert(![...line].some(isControl), `a raw control character reached the output: ${JSON.stringify(line)}`);
+    }
+    assert(warning.includes("\\u001b[31mRED"), `the escape byte is not shown as a JSON escape: ${warning}`);
+    assert(
+      warning.includes("\\u009bcsi") && warning.includes("\\u007fdel"),
+      `the CSI and the DEL are not shown as escapes: ${warning}`,
+    );
+  });
+});
+
+// ─── a pin that failed after the checkout moved says nothing about the snapshot job
+
+test("release", "a pin whose reload failed after the checkout moved says nothing about the snapshot job, and the same setup says it when the reload works", () => {
+  withReleaseFixture((fx) => {
+    // The 08:30 job is installed, the checkout will move, launchctl load fails,
+    // and a stale snapshot plist is there to be reported if pin were to look.
+    writePlistFile(fx.plistPath, jobPlistXml(BARE_SCRIPT));
+    const snap = writeSnapshotPlist(fx, "$HOME/Projects/chamber/scripts/daily-snapshot.sh");
+    const failed = pinRelease({ ...pinOpts(fx, "v1", fakeLaunchctl({ loaded: false, load: "fails" }).run), snapshotPlistPath: snap });
+    assert(failed.code === 1, `pin reported success: ${failed.out.join("\n")}`);
+    assert(failed.out.some((l) => l.includes("is on v1")), `the checkout did not move, so this is not the case under test:\n${failed.out.join("\n")}`);
+    assert(failed.err.some((l) => l.includes("launchctl load failed")), failed.err.join("\n"));
+    const said = [...failed.out, ...failed.err].filter((l) => l.toLowerCase().includes("snapshot"));
+    assert(said.length === 0, `a failed pin spoke about the snapshot job:\n${said.join("\n")}`);
+
+    // The control: the same plist, and a reload that works, is reported. Without
+    // this, "said nothing" could be a snapshot path nothing ever looks at.
+    const worked = pinRelease({ ...pinOpts(fx, "v1", fakeLaunchctl({ loaded: false }).run), snapshotPlistPath: snap });
+    assert(worked.code === 0, worked.err.join("\n"));
+    assert(worked.out.some((l) => l.startsWith(SNAPSHOT_WARNING)), `the control did not warn:\n${worked.out.join("\n")}`);
+  });
+});
+
+// ─── a model file that is not a regular file is refused, not waited on ──────
+
+/** A FIFO at `path`. Nothing ever opens its other end. */
+function makeFifo(path: string): void {
+  const r = spawnSync("mkfifo", [path], { encoding: "utf8" });
+  assert(r.status === 0, `mkfifo ${path} failed: ${r.stderr}`);
+}
+
+/** The interpreter the embedder tests are told to use: CHAMBER_PYTHON when set, else python3 from PATH. */
+function embedPython(): string {
+  return (process.env.CHAMBER_PYTHON ?? "").trim() || "python3";
+}
+
+test("config", "a model file that is a FIFO or a directory is refused with exit 3 in every mode, without waiting, and a missing weights file stays exit 1", () => {
+  // A model directory whose one file is replaced by `make`'s result.
+  const dirWith = (name: "model_quantized.onnx" | "tokenizer.json", make: (path: string) => void): string => {
+    const dir = minilmDirWith({});
+    rmSync(join(dir, name));
+    make(join(dir, name));
+    return dir;
+  };
+  const fifoTokenizer = dirWith("tokenizer.json", makeFifo);
+  const dirTokenizer = dirWith("tokenizer.json", (p) => mkdirSync(p));
+  const fifoWeights = dirWith("model_quantized.onnx", makeFifo);
+  const noWeights = dirWith("model_quantized.onnx", () => undefined);
+  try {
+    for (const [label, args, input] of [
+      ["one-shot", ["a sentence"], undefined],
+      ["--json -", ["--json", "-"], '["a sentence"]'],
+      ["--serve", ["--serve"], '["a sentence"]\n'],
+    ] as const) {
+      for (const [what, dir] of [
+        ["a FIFO tokenizer.json", fifoTokenizer],
+        ["a directory as tokenizer.json", dirTokenizer],
+        ["a FIFO weights file", fifoWeights],
+      ] as const) {
+        // Bounded: a read that waits for a writer that never comes is killed
+        // after 10 s and fails here, instead of hanging the suite.
+        const r = spawnSync(embedPython(), [EMBED_SCRIPT, ...args], {
+          encoding: "utf8",
+          input,
+          timeout: 10_000,
+          env: { ...process.env, CHAMBER_MINILM_DIR: dir },
+        });
+        assert(r.error === undefined, `${label}, ${what}: the script did not finish within 10 s (${String(r.error)})`);
+        assert(r.status === 3, `${label}, ${what}: exit ${r.status}, stderr ${r.stderr}`);
+        assert(r.stdout === "", `${label}, ${what}: wrote a reply before refusing: ${r.stdout}`);
+        const lines = r.stderr.trim().split("\n");
+        assert(lines.length === 1, `${label}, ${what}: expected one stderr line, got ${lines.length}: ${r.stderr}`);
+        assert(lines[0]!.includes("is not a regular file"), `${label}, ${what}: the line does not say why: ${lines[0]}`);
+      }
+      // No weights file at all is still no embedder: exit 1, not a refusal.
+      const none = runEmbedScript(noWeights, args, input);
+      assert(none.status === 1 && none.stderr.includes("missing model"), `${label}, no weights file: exit ${none.status}, stderr ${none.stderr}`);
+    }
+  } finally {
+    for (const dir of [fifoTokenizer, dirTokenizer, fifoWeights, noWeights]) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("config", "the embedder's docstrings say a model file that cannot be read or is not a regular file is exit 3", () => {
+  const text = readFileSync(EMBED_SCRIPT, "utf8").replace(/\s+/g, " ");
+  const verify = text.slice(text.indexOf("def verify_weights"), text.indexOf("global _weights_verified"));
+  assert(verify.length > 0, "could not find verify_weights in scripts/embed_minilm.py");
+  assert(
+    verify.includes("a model file is not a regular file or cannot be read"),
+    "the verify_weights docstring does not say a non-regular or unreadable model file is exit 3",
+  );
+  const head = text.slice(0, text.indexOf("from __future__"));
+  assert(head.includes("a model file is not a regular file"), "the module docstring does not say a non-regular model file is exit 3");
+});
+
+// ─── DEL and the C1 controls are escaped in what a file makes pin print ─────
+
+test("release", "jsonForTerminal escapes DEL and the C1 controls that JSON.stringify leaves raw, and the snapshot warning shows the plist's script that way", () => {
+  assert(pinApi.jsonForTerminal("a\u009bb\u007fc\u001bd") === '"a\\u009bb\\u007fc\\u001bd"', pinApi.jsonForTerminal("a\u009bb\u007fc\u001bd"));
+  assert(pinApi.jsonForTerminal('say "hi"\\') === JSON.stringify('say "hi"\\'), "an ordinary string is not what JSON.stringify makes");
+  assert(pinApi.jsonForTerminal("é ü 日本") === JSON.stringify("é ü 日本"), "printable non-ASCII was escaped");
+  withReleaseFixture((fx) => {
+    // The text reader hands the script through as written; it carries a CSI
+    // (U+009B) and a DEL, and shell syntax that must stay out of the commands.
+    const snap = writeSnapshotPlist(fx, "/x/daily-snapshot.sh\u009b\u007f; touch PWNED");
+    const lines = pinApi.snapshotJobNotice(snap, fx.source, fx.releaseDir, noPlistParser);
+    const warning = lines.find((l) => l.startsWith(SNAPSHOT_WARNING));
+    assert(warning !== undefined && warning.includes("it runs"), lines.join("\n"));
+    assert(warning.includes("\\u009b\\u007f"), `the script's CSI and DEL are not shown as escapes: ${warning}`);
+    for (const line of lines) {
+      assert(![...line].some((ch) => ch.charCodeAt(0) === 0x7f || (ch.charCodeAt(0) >= 0x80 && ch.charCodeAt(0) <= 0x9f)), `a raw DEL or C1 reached the output: ${JSON.stringify(line)}`);
+    }
+  });
+});
+
+// ─── a child's stderr is escaped before it reaches a terminal ───────────────
+
+/**
+ * The first character of `text` a terminal would act on (a C0 control, DEL or a
+ * C1 control) as "U+XXXX", or null. A char-code loop: a control-character class
+ * in a regular expression is what the no-control-regex rule refuses.
+ */
+function firstRawControl(text: string): string | null {
+  for (const ch of text) {
+    const c = ch.codePointAt(0) ?? 0;
+    if (c < 0x20 || c === 0x7f || (c >= 0x80 && c <= 0x9f)) return `U+${c.toString(16).padStart(4, "0")}`;
+  }
+  return null;
+}
+
+test("release", "a release whose bin writes an ESC, a C1 control and a DEL to stderr is refused with them shown as escapes", () => {
+  withReleaseFixture((fx) => {
+    const esc = fixtureCommit(
+      fx.origin,
+      {
+        ...releaseTree("escexit", "1.0.5", 'process.stderr.write("bad \\u001b[31mRED \\u009bcsi \\u007fdel\\n");\nprocess.exit(1);\n'),
+        "README.md": "six\n",
+      },
+      "bin exits non-zero with control bytes on stderr",
+      fx.v2,
+    );
+    fixtureGit(fx.origin, ["tag", "escexit", esc]);
+    const bare = jobPlistXml(BARE_SCRIPT);
+    writePlistFile(fx.plistPath, bare);
+    const lc = fakeLaunchctl({ loaded: true });
+    const r = pinRelease(pinOpts(fx, "escexit", lc.run));
+    assert(r.code === 1, `a release that exits 1 was pinned: ${r.err.join("\n")}`);
+    const line = r.err.find((l) => l.startsWith("chamber pin: the release at escexit did not run: "));
+    assert(line !== undefined && line.includes("exited 1"), r.err.join("\n"));
+    assert(
+      line.includes("\\u001b[31mRED") && line.includes("\\u009bcsi") && line.includes("\\u007fdel"),
+      `the ESC, the CSI and the DEL are not shown as escapes: ${JSON.stringify(line)}`,
+    );
+    for (const l of [...r.out, ...r.err]) {
+      const raw = firstRawControl(l);
+      assert(raw === null, `${raw} reached pin's output: ${JSON.stringify(l)}`);
+    }
+    assert(lc.calls.length === 0, `launchctl was called: ${lc.calls.join(" | ")}`);
+  });
+});
+
+test("config", "stderr with an ESC, a C1 control and a DEL reaches the embedder's errors escaped, on the refusal, probe and embed paths", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-stub-python-"));
+  // An interpreter that reads its stdin, says the same bad line on stderr and exits with `status`.
+  const stub = (status: number): string => {
+    const path = join(dir, `python-exit-${status}`);
+    writeFileSync(path, `#!/bin/sh\ncat >/dev/null\nprintf 'bad \\033[31mRED \\302\\233csi \\177del\\n' >&2\nexit ${status}\n`);
+    chmodSync(path, 0o755);
+    return path;
+  };
+  const savedPython = process.env.CHAMBER_PYTHON;
+  const savedKind = process.env.CHAMBER_EMBEDDER;
+  delete process.env.CHAMBER_EMBEDDER;
+  const shown = (label: string, text: string): void => {
+    assert(
+      text.includes("\\u001b[31mRED") && text.includes("\\u009bcsi") && text.includes("\\u007fdel"),
+      `${label}: the ESC, the CSI and the DEL are not shown as escapes: ${JSON.stringify(text)}`,
+    );
+    for (const l of text.split("\n")) {
+      const raw = firstRawControl(l);
+      assert(raw === null, `${label}: ${raw} reached the message: ${JSON.stringify(l)}`);
+    }
+  };
+  const thrownBy = (run: () => unknown): unknown => {
+    try {
+      run();
+    } catch (e) {
+      return e;
+    }
+    return undefined;
+  };
+  try {
+    // Exit 3: a refusal. The probe holds it, the embed call throws it afresh.
+    process.env.CHAMBER_PYTHON = stub(3);
+    resetMinilmProbe();
+    const probeRefusal = thrownBy(() => minilmAvailable());
+    assert(probeRefusal instanceof MinilmIntegrityError, `the probe did not refuse: ${String(probeRefusal)}`);
+    shown("refusal, probe", probeRefusal.message);
+    const embedRefusal = thrownBy(() => embedMinilm("a sentence"));
+    assert(embedRefusal instanceof MinilmIntegrityError, `the embed call did not refuse: ${String(embedRefusal)}`);
+    shown("refusal, embed", embedRefusal.message);
+
+    // Exit 7: an ordinary failure. The probe reports it in the fallback warning.
+    process.env.CHAMBER_PYTHON = stub(7);
+    resetMinilmProbe();
+    const probed = captureStderr(() => minilmAvailable());
+    assert(probed.value === false, "a probe that exited 7 was taken for a working embedder");
+    assert(probed.stderr.includes("probe exited 7"), `the fallback warning does not carry the probe's failure: ${probed.stderr}`);
+    shown("probe exited", probed.stderr);
+    const embedFailure = thrownBy(() => embedMinilm("a sentence"));
+    assert(
+      embedFailure instanceof Error && embedFailure.message.includes("embed_minilm failed (7)"),
+      `the embed call did not report the failure: ${String(embedFailure)}`,
+    );
+    shown("embed failed", embedFailure.message);
+  } finally {
+    if (savedPython === undefined) delete process.env.CHAMBER_PYTHON;
+    else process.env.CHAMBER_PYTHON = savedPython;
+    if (savedKind !== undefined) process.env.CHAMBER_EMBEDDER = savedKind;
+    resetMinilmProbe();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ─── the Telegram gateway does not spin on a refusal from the Bot API ───────
+
+/** Like captureStderr, for an async `fn`: what it wrote to stderr, kept from the terminal. */
+async function captureStderrAsync(fn: () => Promise<unknown>): Promise<string> {
+  const original = process.stderr.write.bind(process.stderr);
+  let captured = "";
+  process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+    captured += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    await fn();
+  } finally {
+    process.stderr.write = original;
+  }
+  return captured;
+}
+
+/**
+ * A TelegramGateway whose Bot API answers every call with `answer`, as it does
+ * with `{ok:false}` for a revoked token (401), a second poller (409) or a rate
+ * limit (429). No network. The gateway is told to stop from inside its first
+ * `getUpdates` after `windowMs`: a loop that never yields to the event loop
+ * could not be stopped by a timer, so a spinning loop here runs for `windowMs`,
+ * is counted, and is then stopped.
+ */
+class RefusedTelegram extends TelegramGateway {
+  answer: unknown;
+  windowMs: number;
+  polls = 0;
+  sendAttempts = 0;
+  opened = Date.now();
+  constructor(answer: unknown, windowMs: number) {
+    super("TESTTOKEN-not-real");
+    this.answer = answer;
+    this.windowMs = windowMs;
+    this.retryDelayMs = 40;
+  }
+  protected override api(method: string): unknown {
+    if (method === "getUpdates") {
+      this.polls += 1;
+      if (Date.now() - this.opened > this.windowMs) void this.stop();
+      return this.answer;
+    }
+    if (method === "sendMessage") {
+      this.sendAttempts += 1;
+      return this.answer;
+    }
+    throw new Error(`unexpected Bot API method ${method}`);
+  }
+}
+
+test("telegram", "T3_a_getUpdates_the_Bot_API_refuses_is_logged_and_waited_out_not_spun_on", async () => {
+  const refusal = { ok: false, error_code: 401, description: "Unauthorized \u001b[31m\u009b\u007f" };
+  const gw = new RefusedTelegram(refusal, 300);
+  let turns = 0;
+  const logged = await captureStderrAsync(() =>
+    gw.start(async () => {
+      turns += 1;
+      return "never";
+    }),
+  );
+  // 40 ms between polls in 300 ms is about 8; a loop with no wait makes thousands.
+  assert(gw.polls >= 2, `the loop gave up after ${gw.polls} poll(s) instead of trying again`);
+  assert(gw.polls <= 20, `${gw.polls} getUpdates calls in about 300 ms: the loop does not wait after a refusal`);
+  assert(turns === 0, "a refused poll reached the turn");
+  const lines = logged.split("\n").filter((l) => l.includes("getUpdates"));
+  assert(lines.length >= 1, `nothing about the refusal was logged: "${logged}"`);
+  assert(lines.length <= gw.polls, `${lines.length} lines for ${gw.polls} polls`);
+  const line = lines[0]!;
+  assert(line.includes("telegram getUpdates refused"), line);
+  assert(line.includes("error_code 401"), `the line does not say the error code: ${line}`);
+  assert(line.includes("Unauthorized"), `the line does not say the description: ${line}`);
+  assert(line.includes("\\u001b[31m\\u009b\\u007f"), `the description's control characters are not shown as escapes: ${JSON.stringify(line)}`);
+  for (const l of logged.split("\n")) {
+    const raw = firstRawControl(l);
+    assert(raw === null, `${raw} reached stderr: ${JSON.stringify(l)}`);
+  }
+});
+
+test("telegram", "T4_a_sendMessage_the_Bot_API_refuses_is_logged_and_an_accepted_one_is_not", async () => {
+  const blocked = new RefusedTelegram({ ok: false, error_code: 403, description: "Forbidden: bot was blocked by the user" }, 0);
+  const logged = await captureStderrAsync(() => blocked.send({ channel: "telegram", chatId: "9", text: "hello" }));
+  assert(blocked.sendAttempts === 1, `sendMessage was called ${blocked.sendAttempts} times`);
+  assert(logged.includes("telegram sendMessage refused"), `a refused send was silent: "${logged}"`);
+  assert(logged.includes("error_code 403") && logged.includes("Forbidden: bot was blocked by the user"), logged);
+  // An answer that is not the documented shape is a refusal too, and what is in it is escaped.
+  for (const [what, answer] of [
+    ["a code that is not a number", { ok: false, error_code: "4\u001b[2J", description: 7 }],
+    ["no object at all", null],
+    ["ok as a string", { ok: "true" }],
+  ] as const) {
+    const odd = new RefusedTelegram(answer, 0);
+    const oddLog = await captureStderrAsync(() => odd.send({ channel: "telegram", chatId: "9", text: "hello" }));
+    assert(oddLog.includes("telegram sendMessage refused"), `${what}: a send the API did not accept was silent: "${oddLog}"`);
+    const raw = firstRawControl(oddLog.trim());
+    assert(raw === null, `${what}: ${raw} reached stderr: ${JSON.stringify(oddLog)}`);
+  }
+  // The control: an accepted send says nothing, so the line above is the refusal and not a banner.
+  const fine = new RefusedTelegram({ ok: true, result: {} }, 0);
+  const quiet = await captureStderrAsync(() => fine.send({ channel: "telegram", chatId: "9", text: "hello" }));
+  assert(fine.sendAttempts === 1 && quiet === "", `an accepted send wrote to stderr: "${quiet}"`);
+});
+
+// ─── a model folder the script cannot examine is a refusal, not "no embedder" ─
+
+test("config", "a weights path the script cannot examine is refused with exit 3 in every mode, and a missing, dangling or non-directory one stays exit 1", () => {
+  const runIn = (
+    dir: string,
+    args: readonly string[],
+    input: string | undefined,
+  ): { error?: Error; status: number | null; stdout: string; stderr: string } =>
+    spawnSync(embedPython(), [EMBED_SCRIPT, ...args], {
+      encoding: "utf8",
+      input,
+      timeout: 10_000,
+      env: { ...process.env, CHAMBER_MINILM_DIR: dir },
+    });
+  // Root can search any directory, so the locked case is skipped there.
+  const canLock = (process.getuid?.() ?? 0) !== 0;
+  const locked = minilmDirWith({});
+  const dangling = minilmDirWith({});
+  rmSync(join(dangling, "model_quantized.onnx"));
+  symlinkSync(join(dangling, "nowhere"), join(dangling, "model_quantized.onnx"));
+  const loop = minilmDirWith({});
+  rmSync(join(loop, "model_quantized.onnx"));
+  symlinkSync("model_quantized.onnx", join(loop, "model_quantized.onnx"));
+  const underFile = mkdtempSync(join(tmpdir(), "chamber-minilm-file-"));
+  writeFileSync(join(underFile, "not-a-directory"), "x\n");
+  try {
+    if (canLock) chmodSync(locked, 0o000);
+    for (const [label, args, input] of [
+      ["one-shot", ["a sentence"], undefined],
+      ["--json -", ["--json", "-"], '["a sentence"]'],
+      ["--serve", ["--serve"], '["a sentence"]\n'],
+    ] as const) {
+      // Exit 3: the path is there, or may be, and cannot be looked at.
+      const refused: [string, string][] = canLock ? [["a model directory that cannot be searched", locked]] : [];
+      refused.push(["a symlink loop", loop]);
+      for (const [what, dir] of refused) {
+        const r = runIn(dir, args, input);
+        assert(r.error === undefined, `${label}, ${what}: the script did not finish within 10 s (${String(r.error)})`);
+        assert(r.status === 3, `${label}, ${what}: exit ${r.status}, stderr ${r.stderr}`);
+        assert(r.stdout === "", `${label}, ${what}: wrote a reply before refusing: ${r.stdout}`);
+        const lines = r.stderr.trim().split("\n");
+        assert(lines.length === 1, `${label}, ${what}: expected one stderr line, got ${lines.length}: ${r.stderr}`);
+        assert(
+          lines[0]!.includes("cannot read") && lines[0]!.includes("model_quantized.onnx") && !lines[0]!.includes("missing model"),
+          `${label}, ${what}: the line does not say the weights cannot be read: ${lines[0]}`,
+        );
+      }
+      // Exit 1: there is no weights file, and nothing else is wrong.
+      for (const [what, dir] of [
+        ["a dangling symlink as the weights file", dangling],
+        ["CHAMBER_MINILM_DIR naming a file", join(underFile, "not-a-directory")],
+      ] as const) {
+        const r = runIn(dir, args, input);
+        assert(r.error === undefined, `${label}, ${what}: the script did not finish within 10 s (${String(r.error)})`);
+        assert(r.status === 1 && r.stderr.includes("missing model"), `${label}, ${what}: exit ${r.status}, stderr ${r.stderr}`);
+      }
+    }
+  } finally {
+    chmodSync(locked, 0o755);
+    for (const dir of [locked, dangling, loop, underFile]) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("config", "the embedder's docstrings say a weights path that cannot be examined is exit 3 and a missing one is exit 1", () => {
+  const text = readFileSync(EMBED_SCRIPT, "utf8").replace(/\s+/g, " ");
+  const verify = text.slice(text.indexOf("def verify_weights"), text.indexOf("global _weights_verified"));
+  assert(verify.length > 0, "could not find verify_weights in scripts/embed_minilm.py");
+  assert(
+    verify.includes("a weights path that cannot be examined") && verify.includes("a dangling symlink"),
+    "the verify_weights docstring does not say what is exit 3 and what is a missing weights file",
+  );
+  const head = text.slice(0, text.indexOf("from __future__"));
+  assert(
+    head.includes("the weights file cannot be examined") && head.includes("a dangling symlink"),
+    "the module docstring does not say a weights path that cannot be examined is exit 3",
+  );
+});
+
+// ─── the docs say what an npm or Docker install embeds with ─────────────────
+
+test("config", "the docs say an npm or Docker install embeds with hash vectors, and the package and the images really do not carry the model", () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const read = (...parts: string[]): string => readFileSync(join(root, ...parts), "utf8");
+  const flat = (text: string): string => text.replace(/\s+/g, " ");
+  // The facts the docs state. If the package or an image starts to carry the
+  // model, these fail and the docs below are stale.
+  const pkg = JSON.parse(read("package.json")) as { files?: string[] };
+  assert(
+    !(pkg.files ?? []).some((f) => f.replace(/^\.\//, "").startsWith("models")),
+    "package.json now ships models/, but the README and KNOWN_LIMITATIONS say the npm package does not carry the model",
+  );
+  for (const [name, text] of [
+    ["Dockerfile", read("Dockerfile")],
+    ["deploy/Dockerfile", read("deploy", "Dockerfile")],
+  ] as const) {
+    assert(!/^COPY\b.*\bmodels\b/m.test(text), `${name} now copies models/, but the README says the Docker images do not carry the model`);
+  }
+  const readme = flat(read("README.md"));
+  for (const needle of [
+    "An npm or Docker install embeds with `local-hash-v1` vectors, without a warning, unless a local Ollama server answers on 127.0.0.1:11434 or `CHAMBER_EMBEDDER=ollama` is set",
+    "do not carry `models/minilm/`",
+    "pip install --require-hashes -r scripts/requirements-embed.txt",
+    "set `CHAMBER_PYTHON`",
+  ]) {
+    assert(readme.includes(needle), `README.md does not say: ${needle}`);
+  }
+  const limits = flat(read("docs", "KNOWN_LIMITATIONS.md"));
+  assert(!limits.includes("Both ship in the repo"), "KNOWN_LIMITATIONS.md still says both files ship in the repo");
+  assert(
+    limits.includes("the npm package and the Docker images carry the script but not the model file"),
+    "KNOWN_LIMITATIONS.md does not say the npm package and the Docker images lack the model file",
+  );
+  assert(limits.includes("cannot be searched"), "KNOWN_LIMITATIONS.md does not say a model directory that cannot be searched is a refusal");
+  const changelog = read("CHANGELOG.md");
+  const unreleased = changelog.slice(changelog.indexOf("## 0.2.2"), changelog.indexOf("## 0.2.1"));
+  assert(unreleased.length > 0 && unreleased.includes("### Fixed"), "no 0.2.2 / Fixed section found above 0.2.1 in CHANGELOG.md");
+  for (const heading of [
+    "**A child's stderr is escaped before it reaches a terminal.**",
+    "**The Telegram poll loop waits after a refusal from the Bot API.**",
+    "**An unreadable model folder is a refusal, not \"no embedder\".**",
+    "**An npm or Docker install embeds with hash vectors.**",
+  ]) {
+    assert(unreleased.includes(heading), `CHANGELOG.md 0.2.2 does not have: ${heading}`);
+  }
+});
+
+// ─── server.json's description fits what mcp-publisher accepts ──────────────
+
+test("config", "server.json's top-level description is at most the 100 characters mcp-publisher accepts, and the changelog says it changed", () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const registry = JSON.parse(readFileSync(join(root, "server.json"), "utf8")) as { description?: unknown };
+  assert(typeof registry.description === "string" && registry.description.trim() !== "", "server.json has no top-level description");
+  const length = [...registry.description].length;
+  assert(length <= 100, `server.json's description is ${length} characters, and mcp-publisher refuses more than 100: ${registry.description}`);
+  const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+  const unreleased = changelog.slice(changelog.indexOf("## 0.2.2"), changelog.indexOf("## 0.2.1"));
+  assert(
+    unreleased.includes("**The MCP Registry description says what the check does.**"),
+    "CHANGELOG.md 0.2.2 does not mention the server.json description",
+  );
+});
+
+// ─── jsonForTerminal keeps a closed set of characters ───────────────────────
+
+test("release", "jsonForTerminal writes every character that is not a letter, mark, number, punctuation, symbol or the space as an escape", () => {
+  const j = pinApi.jsonForTerminal;
+  // Each of these is a character a terminal acts on, or a log or a pasted message shows as nothing or out of order.
+  for (const [what, ch, escape] of [
+    ["ESC", "\u001b", "\\u001b"],
+    ["DEL", "\u007f", "\\u007f"],
+    ["a C1 control (U+009B is the 8-bit CSI)", "\u009b", "\\u009b"],
+    ["a right-to-left override", "\u202e", "\\u202e"],
+    ["a left-to-right isolate", "\u2066", "\\u2066"],
+    ["a zero-width space", "\u200b", "\\u200b"],
+    ["a zero-width joiner", "\u200d", "\\u200d"],
+    ["a byte order mark", "\ufeff", "\\ufeff"],
+    ["the Arabic letter mark", "\u061c", "\\u061c"],
+    ["the line separator", "\u2028", "\\u2028"],
+    ["the paragraph separator", "\u2029", "\\u2029"],
+    ["a no-break space", "\u00a0", "\\u00a0"],
+    ["an em space", "\u2003", "\\u2003"],
+    ["an ideographic space", "\u3000", "\\u3000"],
+    ["a private-use character", "\ue000", "\\ue000"],
+    ["an unassigned code point", "\u0378", "\\u0378"],
+    ["a lone high surrogate", "\ud83d", "\\ud83d"],
+    ["a lone low surrogate", "\ude00", "\\ude00"],
+    ["a tag character, which is above U+FFFF and so a surrogate pair", "\u{e0041}", "\\udb40\\udc41"],
+    ["the last code point, also a surrogate pair", "\u{10ffff}", "\\udbff\\udfff"],
+  ] as const) {
+    const out = j(`a${ch}b`);
+    assert(out === `"a${escape}b"`, `${what}: got ${out}, wanted "a${escape}b"`);
+    assert(JSON.parse(out) === `a${ch}b`, `${what}: ${out} does not parse back to the input`);
+  }
+  // Each of these is text a person wrote, and comes out exactly as JSON.stringify writes it.
+  for (const [what, text] of [
+    ["accented Latin", "café über"],
+    ["Arabic", "مرحبا بالعالم"],
+    ["Chinese", "你好，世界"],
+    ["emoji, which are surrogate pairs", "\u{1f600} \u{1f680}"],
+    ["a combining mark and a variation selector", "e\u0301 \u2764\ufe0f"],
+    ["a currency symbol, a dash and a digit from another script", "€5 — ٣"],
+    ["the ASCII punctuation JSON leaves alone", "!#$%&'()*+,-./:;<=>?@[]^_`{|}~"],
+    ["spaces between words", "a b  c"],
+    ["the quotes, the backslash and the five controls JSON has short escapes for", 'say "hi"\\ \b\f\n\r\t'],
+    ["nothing", ""],
+  ] as const) {
+    assert(j(text) === JSON.stringify(text), `${what}: got ${j(text)}, JSON.stringify writes ${JSON.stringify(text)}`);
+    assert(JSON.parse(j(text)) === text, `${what}: ${j(text)} does not parse back to the input`);
+  }
+  // The zero-width joiner is the price: an emoji sequence shows it as an escape.
+  assert(j("\u{1f468}\u200d\u{1f469}") === '"\u{1f468}\\u200d\u{1f469}"', `a joined emoji sequence: ${j("\u{1f468}\u200d\u{1f469}")}`);
+  // Every code point. What is kept is a letter, mark, number, punctuation mark, symbol or the space, written
+  // from the complement (control, format, surrogate, private use, unassigned, separator) so that this does
+  // not repeat the implementation's expression; what is not kept is ASCII only; and all of it parses back.
+  const notKept = /^[\p{C}\p{Z}]$/u;
+  for (let cp = 0; cp <= 0x10ffff; cp++) {
+    const ch = String.fromCodePoint(cp);
+    const out = j(ch);
+    if (JSON.parse(out) !== ch) assert(false, `U+${cp.toString(16)} does not parse back from ${out}`);
+    const kept = ch === " " || !notKept.test(ch);
+    if (ch === '"' || ch === "\\") {
+      if (out !== JSON.stringify(ch)) assert(false, `U+${cp.toString(16)} came out as ${out}`);
+    } else if (kept) {
+      if (out !== `"${ch}"`) assert(false, `U+${cp.toString(16)} is kept but came out as ${out}`);
+    } else if ([...out].some((c) => (c.codePointAt(0) ?? 0) > 0x7e)) {
+      assert(false, `U+${cp.toString(16)} is not kept and was not escaped: ${out}`);
+    }
+  }
+});
+
+// ─── the Telegram gateway prints nothing from the network raw, and backs off ─
+
+/** A `curl` first on PATH for the length of `fn`: it reads its stdin, then runs `script`. */
+async function withCurlScript<T>(script: string, fn: () => Promise<T>): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-curlscript-"));
+  writeFileSync(join(dir, "curl"), `#!/bin/sh\ncat >/dev/null\n${script}\n`, { mode: 0o755 });
+  const savedPath = process.env.PATH;
+  try {
+    process.env.PATH = `${dir}:${savedPath ?? ""}`;
+    return await fn();
+  } finally {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** A TelegramGateway whose real `api` can be called, and whose retry delay is short. */
+class ApiTelegram extends TelegramGateway {
+  constructor() {
+    super("TESTTOKEN-not-real");
+    this.retryDelayMs = 20;
+  }
+  call(method: string): unknown {
+    return this.api(method);
+  }
+}
+
+/** Throws what `thrown` lists, one entry per getUpdates, then stops and answers with an accepted, empty reply. */
+class ThrowingTelegram extends TelegramGateway {
+  thrown: unknown[];
+  polls = 0;
+  constructor(thrown: unknown[]) {
+    super("TESTTOKEN-not-real");
+    this.thrown = thrown;
+    this.retryDelayMs = 5;
+  }
+  protected override api(): unknown {
+    this.polls += 1;
+    if (this.polls > this.thrown.length) {
+      void this.stop();
+      return { ok: true, result: [] };
+    }
+    throw this.thrown[this.polls - 1];
+  }
+}
+
+/** Answers getUpdates from `script` (an Error in it is thrown), then stops itself and answers with an accepted, empty reply. */
+class ScriptedTelegram extends TelegramGateway {
+  script: unknown[];
+  constructor(script: readonly unknown[]) {
+    super("TESTTOKEN-not-real");
+    this.script = [...script];
+  }
+  protected override api(method: string): unknown {
+    if (method !== "getUpdates") throw new Error(`unexpected Bot API method ${method}`);
+    if (this.script.length === 0) {
+      void this.stop();
+      return { ok: true, result: [] };
+    }
+    const next = this.script.shift();
+    if (next instanceof Error) throw next;
+    return next;
+  }
+}
+
+/** Stops itself, then throws, with a retry delay of 15 s. */
+class StopsThenThrows extends TelegramGateway {
+  constructor() {
+    super("TESTTOKEN-not-real");
+    this.retryDelayMs = 15_000;
+  }
+  protected override api(): unknown {
+    void this.stop();
+    throw new Error("thrown after stop()");
+  }
+}
+
+/** Runs `fn` with setTimeout replaced by a recorder that fires at once, and returns the delays it was asked for. */
+async function recordedDelays(fn: () => Promise<unknown>): Promise<number[]> {
+  const real = globalThis.setTimeout;
+  const asked: number[] = [];
+  globalThis.setTimeout = ((handler: () => void, ms?: number): ReturnType<typeof setTimeout> => {
+    asked.push(ms ?? 0);
+    return real(handler, 0);
+  }) as unknown as typeof setTimeout;
+  try {
+    await fn();
+  } finally {
+    globalThis.setTimeout = real;
+  }
+  return asked;
+}
+
+/** Whether `p` settles within `ms`. */
+function settlesWithin(p: Promise<unknown>, ms: number): Promise<boolean> {
+  return new Promise<boolean>((ok) => {
+    const timer = setTimeout(() => ok(false), ms);
+    void p.then(() => {
+      clearTimeout(timer);
+      ok(true);
+    });
+  });
+}
+
+// A body that is not JSON (an ESC, then 300 zeros, then a tail marker), and a curl that fails with bad bytes on stderr.
+const NON_JSON_CURL = "printf '<html>\\033[31m boom %0300d TAILMARK\\n200' 0";
+const FAILING_CURL = "printf 'curl: (22) bad \\033[31mRED \\302\\233csi \\177del\\n' >&2\nexit 22";
+const REFUSE_401 = { ok: false, error_code: 401, description: "Unauthorized" };
+
+test("telegram", "T5_a_body_that_is_not_JSON_is_reported_by_its_size_only_and_a_curl_that_fails_by_its_exit_code", async () => {
+  await withCurlScript(NON_JSON_CURL, async () => {
+    let caught: unknown;
+    try {
+      new ApiTelegram().call("getUpdates");
+    } catch (e) {
+      caught = e;
+    }
+    assert(caught instanceof Error, `a non-JSON body did not throw: ${String(caught)}`);
+    // Its size, and not one word of it.
+    assert(/^telegram api returned non-JSON \(\d+ bytes\)$/.test(caught.message), `the error is not the size alone: ${JSON.stringify(caught.message)}`);
+  });
+  await withCurlScript(FAILING_CURL, async () => {
+    let caught: unknown;
+    try {
+      new ApiTelegram().call("getUpdates");
+    } catch (e) {
+      caught = e;
+    }
+    assert(caught instanceof Error, `a curl that failed did not throw: ${String(caught)}`);
+    // curl's exit code, and not a word of what it wrote to stderr.
+    assert(caught.message === "telegram api failed: curl exit 22", `unexpected message: ${JSON.stringify(caught.message)}`);
+  });
+  // The loop, end to end: the real api() throws, and the line the catch prints is one escaped line.
+  await withCurlScript(NON_JSON_CURL, async () => {
+    const gw = new ApiTelegram();
+    const logged = await captureStderrAsync(async () => {
+      const done = gw.start(async () => "never");
+      await new Promise<void>((r) => setTimeout(r, 250));
+      await gw.stop();
+      await done;
+    });
+    const lines = logged.split("\n").filter((l) => l.includes("telegram poll error"));
+    assert(lines.length >= 1, `nothing was logged about a body that is not JSON: "${logged}"`);
+    for (const l of logged.split("\n")) {
+      const raw = firstRawControl(l);
+      assert(raw === null, `${raw} reached stderr: ${JSON.stringify(l)}`);
+    }
+    assert(/non-JSON \(\d+ bytes\)/.test(lines[0]!) && !lines[0]!.includes("boom"), `the line does not say what happened, or quotes the body: ${lines[0]}`);
+  });
+});
+
+test("telegram", "T11_the_bot_token_never_reaches_a_log_line_or_an_error_even_when_the_answer_echoes_it", async () => {
+  // A curl that answers with what it was asked: the URL is on its stdin, as httpSync sends it, so the page
+  // echoes /bot<token>/getUpdates the way a proxy's or a captive portal's error page can.
+  const token = "123456789:AAH-secret_PART-for-the-test";
+  const secret = token.slice(token.indexOf(":") + 1);
+  const leaks = (text: string): boolean => text.includes(secret) || text.includes(token.slice(0, 14));
+  const dir = mkdtempSync(join(tmpdir(), "chamber-curlecho-"));
+  const savedPath = process.env.PATH;
+  const run = (script: string, fn: () => void): void => {
+    writeFileSync(join(dir, "curl"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+    fn();
+  };
+  class EchoTelegram extends TelegramGateway {
+    constructor() {
+      super(token);
+    }
+    call(): unknown {
+      return this.api("getUpdates");
+    }
+  }
+  try {
+    process.env.PATH = `${dir}:${savedPath ?? ""}`;
+    const messages: string[] = [];
+    const caught = (fn: () => unknown): void => {
+      try {
+        fn();
+        messages.push("(did not throw)");
+      } catch (e) {
+        messages.push(e instanceof Error ? e.message : String(e));
+      }
+    };
+    // A page that is not JSON, echoing the request (the token in the URL on curl's stdin).
+    run(`printf '<h1>404</h1> '; cat`, () => caught(() => new EchoTelegram().call()));
+    // The token starting at character 180, so a cut at 200 made before the token is removed keeps its first 20.
+    run(`cat >/dev/null; printf '%0180d${token}' 0`, () => caught(() => new EchoTelegram().call()));
+    // A curl that fails and repeats the request on stderr, cut and upper-cased past any copy redaction.
+    run(`cat >&2; printf ' %s' '${secret.slice(0, 20).toUpperCase()}' >&2; exit 22`, () => caught(() => new EchoTelegram().call()));
+    assert(messages.length === 3 && !messages.includes("(did not throw)"), `expected three errors: ${JSON.stringify(messages)}`);
+    for (const m of messages) {
+      assert(!leaks(m), `the token is in an error message: ${JSON.stringify(m)}`);
+    }
+    assert(messages[0]!.startsWith("telegram api returned non-JSON (") && messages[1]!.startsWith("telegram api returned non-JSON ("), `a page that is not JSON is quoted: ${JSON.stringify(messages)}`);
+    assert(messages[2] === "telegram api failed: curl exit 22", `curl's stderr reached the error: ${JSON.stringify(messages[2])}`);
+    // JSON refusals whose description and code repeat the token: whole, upper-cased, cut to 20 characters of
+    // the secret, and base64-encoded. Through the poll loop and its log line.
+    const b64 = Buffer.from(`/bot${token}/getUpdates`).toString("base64");
+    const lines = [
+      `{"ok":false,"error_code":404,"description":"no route /bot${token}/getUpdates"}`,
+      `{"ok":false,"error_code":404,"description":"NO ROUTE /BOT${token.toUpperCase()}/GETUPDATES"}`,
+      `{"ok":false,"error_code":404,"description":"no route /bot${token.slice(0, 30)}"}`,
+      `{"ok":false,"error_code":"E${secret.slice(0, 20).toUpperCase()}","description":"see ?r=${b64}"}`,
+    ];
+    run(`cat >/dev/null; n=$(cat "${dir}/n" 2>/dev/null || echo 0); echo $((n + 1)) > "${dir}/n"; case $n in ${lines.map((l, i) => `${i}) printf '%s' '${l}' ;;`).join(" ")} *) printf '%s' '{"ok":false,"error_code":404,"description":"Not Found"}' ;; esac`, () => undefined);
+    const gw = new EchoTelegram();
+    (gw as unknown as { retryDelayMs: number }).retryDelayMs = 20;
+    const logged = await captureStderrAsync(async () => {
+      const done = gw.start(async () => "never");
+      await new Promise<void>((r) => setTimeout(r, 700));
+      await gw.stop();
+      await done;
+    });
+    const refused = logged.split("\n").filter((l) => l.includes("getUpdates refused"));
+    assert(refused.length >= lines.length, `expected ${lines.length} refusal lines, got ${refused.length}: "${logged}"`);
+    assert(!leaks(logged) && !logged.toLowerCase().includes(secret.toLowerCase().slice(0, 16)), `the token reached stderr: ${JSON.stringify(logged)}`);
+    assert(!logged.includes(b64.slice(8, 24)), `the base64 echo reached stderr: ${JSON.stringify(logged)}`);
+    assert(logged.includes("Not Found"), `the API's own words were masked too: "${logged}"`);
+  } finally {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+    rmSync(dir, { recursive: true, force: true });
+  }
+  // Anything else the loop catches (it also runs the turn) is cleaned too, not only what api() threw.
+  class ThrowsTokenTelegram extends TelegramGateway {
+    rounds = 0;
+    constructor() {
+      super(token);
+      this.retryDelayMs = 5;
+    }
+    protected override api(): unknown {
+      this.rounds += 1;
+      if (this.rounds > 1) void this.stop();
+      throw new Error(`turn failed calling https://api.telegram.org/bot${token}/x`);
+    }
+  }
+  const thrown = await captureStderrAsync(() => new ThrowsTokenTelegram().start(async () => "never"));
+  assert(thrown.includes("telegram poll error"), `nothing was logged for a thrown error: "${thrown}"`);
+  assert(!leaks(thrown), `the token in a thrown error reached stderr: ${JSON.stringify(thrown)}`);
+  // The helper itself: every copy goes, longest first, and a short or missing secret half is left alone.
+  assert(withoutTelegramToken(`a ${token} b ${secret} c`, token) === "a <token> b <token> c", "withoutTelegramToken left a copy");
+  assert(withoutTelegramToken("plain", "") === "plain", "an empty token changed the text");
+  assert(withoutTelegramToken(`x ${token.toUpperCase()} y`, token) === "x <token> y", "an upper-cased copy was left");
+  assert(
+    telegramApiText(`Conflict: terminated by other getUpdates request ${secret.slice(0, 18)}`, token) ===
+      "Conflict: terminated by other getUpdates request <redacted>",
+    "telegramApiText did not mask a cut copy, or masked the API's own words",
+  );
+});
+
+test("telegram", "T6_the_poll_loop_prints_whatever_was_thrown_as_an_escaped_string", async () => {
+  const gw = new ThrowingTelegram([
+    new Error("boom \u001b[31m\u009b\u007f\u202e"),
+    "plain string \u001b[2J",
+    { toString: (): string => "object \u001b]0;title\u0007" },
+    Object.assign(new Error("message"), { name: "Nm\u001b[1mame" }),
+  ]);
+  const logged = await captureStderrAsync(() => gw.start(async () => "never"));
+  const lines = logged.split("\n").filter((l) => l.includes("telegram poll error"));
+  assert(lines.length === 4, `expected four poll error lines, got ${lines.length}: "${logged}"`);
+  for (const l of logged.split("\n")) {
+    const raw = firstRawControl(l);
+    assert(raw === null, `${raw} reached stderr: ${JSON.stringify(l)}`);
+    assert(!l.includes("\u202e"), `a right-to-left override reached stderr: ${JSON.stringify(l)}`);
+  }
+  assert(lines[0]!.includes("boom \\u001b[31m\\u009b\\u007f\\u202e"), `the Error's message is not shown as escapes: ${lines[0]}`);
+  assert(lines[1]!.includes("plain string \\u001b[2J"), `a thrown string is not shown as escapes: ${lines[1]}`);
+  assert(lines[2]!.includes("object \\u001b]0;title\\u0007"), `a thrown object is not shown as escapes: ${lines[2]}`);
+  assert(lines[3]!.includes("Nm\\u001b[1mame"), `the Error's name is not shown as escapes: ${lines[3]}`);
+});
+
+test("telegram", "T7_consecutive_failed_rounds_wait_longer_each_time_up_to_five_minutes_and_an_accepted_answer_starts_over", async () => {
+  const gw = new ScriptedTelegram([
+    ...Array.from({ length: 10 }, () => REFUSE_401),
+    { ok: true, result: [] },
+    REFUSE_401,
+    REFUSE_401,
+    new Error("a thrown error is a failed round too"),
+    { ok: false, error_code: 404, description: "Not Found" },
+  ]);
+  let delays: number[] = [];
+  const logged = await captureStderrAsync(async () => {
+    delays = await recordedDelays(() => gw.start(async () => "never"));
+  });
+  // The default 3000 ms doubles to 192000 and then stops at five minutes (300000); the accepted answer in the
+  // middle sets it back to 3000; the thrown error and the 404 after it carry on from there.
+  const want = [3000, 6000, 12000, 24000, 48000, 96000, 192000, 300000, 300000, 300000, 3000, 6000, 12000, 24000];
+  assert(delays.join(",") === want.join(","), `the loop waited ${delays.join(",")}, wanted ${want.join(",")}`);
+  const errorLines = logged.split("\n").filter((l) => l.includes("telegram poll error"));
+  assert(errorLines.length === 1, `expected one poll error line, got ${errorLines.length}: "${logged}"`);
+});
+
+test("telegram", "T8_a_429_waits_as_long_as_retry_after_says_up_to_five_minutes_and_other_values_are_ignored", async () => {
+  const limited = (retryAfter: unknown): unknown => ({
+    ok: false,
+    error_code: 429,
+    description: "Too Many Requests: retry later",
+    parameters: { retry_after: retryAfter },
+  });
+  const gw = new ScriptedTelegram([
+    limited(7),
+    limited(100000),
+    REFUSE_401,
+    limited(0),
+    limited("7"),
+    limited(-3),
+    { ok: false, error_code: 429, parameters: null },
+    limited(1.5),
+    limited(0.5),
+    limited(0.001),
+    limited(5e-324),
+  ]);
+  let delays: number[] = [];
+  await captureStderrAsync(async () => {
+    delays = await recordedDelays(() => gw.start(async () => "never"));
+  });
+  // 7 s as asked; 100000 s capped at five minutes; the 401 is the third failed round in a row, so 3000 * 4;
+  // a zero, a string, a negative number and a null `parameters` are not a wait the API asked for, so the
+  // doubling goes on (24000, 48000, 96000, 192000); 1.5 s is honoured; anything under a second waits a
+  // second, or a tiny retry_after would bring back the loop with no delay.
+  const want = [7000, 300000, 12000, 24000, 48000, 96000, 192000, 1500, 1000, 1000, 1000];
+  assert(delays.join(",") === want.join(","), `the loop waited ${delays.join(",")}, wanted ${want.join(",")}`);
+});
+
+test("telegram", "T9_stop_ends_a_wait_of_seconds_and_a_loop_that_was_stopped_does_not_start_one", async () => {
+  // Asked to wait 15 s; stopped after 60 ms.
+  const waiting = new RefusedTelegram({ ok: false, error_code: 429, parameters: { retry_after: 15 } }, 1e9);
+  await captureStderrAsync(async () => {
+    const done = waiting.start(async () => "never");
+    await new Promise<void>((r) => setTimeout(r, 60));
+    await waiting.stop();
+    assert(await settlesWithin(done, 2000), "stop() did not end a loop that was waiting out a 15 s retry_after");
+  });
+  assert(waiting.polls === 1, `the loop asked ${waiting.polls} times; it should not ask again once stopped`);
+  // stop() arrives while the loop is in a poll or a turn, and an error follows: the wait after it must not start.
+  await captureStderrAsync(async () => {
+    const late = new StopsThenThrows();
+    assert(await settlesWithin(late.start(async () => "never"), 2000), "a loop that was stopped before its wait still waited 15 s");
+  });
+});
+
+test("telegram", "T10_a_refusal_description_is_cut_at_300_characters_and_a_non_numeric_code_is_not_printed", async () => {
+  // Words, as the API's text is: a long unbroken run would be masked as part of a token (T11).
+  const gw = new RefusedTelegram({ ok: false, error_code: "Q ".repeat(500), description: "Z ".repeat(150) + "TAILMARK" }, 0);
+  const logged = await captureStderrAsync(() => gw.send({ channel: "telegram", chatId: "9", text: "hello" }));
+  const count = (ch: string): number => logged.split(ch).length - 1;
+  assert(count("Z") === 150 && !logged.includes("TAILMARK"), `the description is not cut at 300 characters: ${count("Z")} Z, tail ${logged.includes("TAILMARK")}`);
+  // An error_code that is not a number is not printed at all: the Bot API's is always a number.
+  assert(count("Q") === 0 && logged.includes("error_code (not a number)"), `a non-numeric error code was printed: ${count("Q")} Q`);
+});
+
+// ─── deploy/Dockerfile has a HEALTHCHECK that works ─────────────────────────
+
+test("server", "deploy/Dockerfile's HEALTHCHECK has compose's timings, and its command is healthy for a running server on PORT and unhealthy for anything else", async () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const dockerfile = readFileSync(join(root, "deploy", "Dockerfile"), "utf8").replace(/\\\n\s*/g, " ");
+  const instructions = dockerfile.split("\n").filter((l) => l.startsWith("HEALTHCHECK"));
+  assert(instructions.length === 1, `deploy/Dockerfile has ${instructions.length} HEALTHCHECK instructions, wanted one`);
+  const instruction = instructions[0]!;
+  // The same timings as the healthcheck the compose file already has.
+  const compose = readFileSync(join(root, "deploy", "docker-compose.yml"), "utf8");
+  for (const key of ["interval", "timeout", "retries"]) {
+    const value = new RegExp(`^\\s+${key}:\\s*(\\S+)\\s*$`, "m").exec(compose)?.[1];
+    assert(value !== undefined, `docker-compose.yml has no healthcheck ${key}`);
+    assert(instruction.includes(`--${key}=${value} `), `the HEALTHCHECK does not say --${key}=${value}, as docker-compose.yml does: ${instruction}`);
+  }
+  // The command, as docker runs it: exec form, in the container's environment.
+  const json = / CMD (\[.*\])\s*$/.exec(instruction)?.[1];
+  assert(json !== undefined, `the HEALTHCHECK has no exec-form CMD: ${instruction}`);
+  const parsed: unknown = JSON.parse(json);
+  const argv: string[] = Array.isArray(parsed) ? parsed.filter((p): p is string => typeof p === "string") : [];
+  assert(argv.length === 3 && argv[0] === "node" && argv[1] === "-e", `the HEALTHCHECK command is not node -e <script>: ${json}`);
+  // An IPv4 literal: `localhost` can resolve to ::1, where the server, bound to 0.0.0.0, does not listen.
+  assert(argv[2]!.includes("http://127.0.0.1:"), `the HEALTHCHECK does not ask 127.0.0.1: ${json}`);
+  // Asynchronous: the 503 server below lives in this process, and a synchronous spawn would stop it from answering.
+  const probe = (port: number): Promise<number | null> =>
+    new Promise((ok) => {
+      const child = spawn(process.execPath, ["-e", argv[2]!], { env: { ...process.env, PORT: String(port) }, stdio: "ignore" });
+      const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        ok(code);
+      });
+    });
+  const guarded = await startLiveServer({ CHAMBER_API_TOKEN: "test-token-value" });
+  try {
+    assert((await probe(guarded.port)) === 0, "the HEALTHCHECK says a running server that needs a token is unhealthy; /health takes none");
+    assert((await probe(await freePort())) === 1, "the HEALTHCHECK says a port nothing listens on is healthy, or it is not reading PORT");
+  } finally {
+    await guarded.stop();
+  }
+  const open = await startLiveServer();
+  try {
+    assert((await probe(open.port)) === 0, "the HEALTHCHECK says a running server with no token is unhealthy (its Host header must name loopback)");
+  } finally {
+    await open.stop();
+  }
+  assert((await probe(open.port)) === 1, "the HEALTHCHECK says a stopped server is healthy");
+  const { createServer: createHttpServer } = await import("node:http");
+  const failing = createHttpServer((_req, res) => {
+    res.statusCode = 503;
+    res.end("down");
+  });
+  const failingPort: number = await new Promise<number>((ok) => failing.listen(0, "127.0.0.1", () => ok((failing.address() as AddressInfo).port)));
+  try {
+    assert((await probe(failingPort)) === 1, "the HEALTHCHECK says a server that answers /health with 503 is healthy");
+  } finally {
+    await new Promise<void>((ok) => failing.close(() => ok()));
+  }
+});
+
+// ─── the refusal's advice fits a hash that does not match and a file that cannot be read ─
+
+test("config", "a refusal's advice covers a hash that does not match and a file that cannot be read, and only the exit code makes a failure a refusal", () => {
+  const covers = (label: string, message: string): void => {
+    for (const needle of [
+      "were refused or could not be read",
+      "differs from what models/minilm/VERSION records",
+      "is not a regular file",
+      "fix its permissions",
+    ]) {
+      assert(message.includes(needle), `${label}: the advice does not say "${needle}": ${message}`);
+    }
+    assert(!message.includes("in their place: put back"), `${label}: the advice still tells every refusal to put the files back: ${message}`);
+  };
+  const thrownBy = (run: () => unknown): unknown => {
+    try {
+      run();
+    } catch (e) {
+      return e;
+    }
+    return undefined;
+  };
+  covers("a hash detail", new MinilmIntegrityError('"model_quantized.onnx has SHA-256 aa, but VERSION records bb"').message);
+  covers("a remembered refusal", new MinilmIntegrityError('"model_quantized.onnx has SHA-256 aa, but VERSION records bb"', true).message);
+
+  const loop = minilmDirWith({});
+  rmSync(join(loop, "model_quantized.onnx"));
+  symlinkSync("model_quantized.onnx", join(loop, "model_quantized.onnx"));
+  const notAFile = minilmDirWith({});
+  rmSync(join(notAFile, "model_quantized.onnx"));
+  mkdirSync(join(notAFile, "model_quantized.onnx"));
+  const stubs = mkdtempSync(join(tmpdir(), "chamber-stub-python-"));
+  const stub = (status: number, said: string): string => {
+    const path = join(stubs, `python-exit-${status}`);
+    writeFileSync(path, `#!/bin/sh\ncat >/dev/null\necho '${said}' >&2\nexit ${status}\n`);
+    chmodSync(path, 0o755);
+    return path;
+  };
+  const savedPython = process.env.CHAMBER_PYTHON;
+  const savedDir = process.env.CHAMBER_MINILM_DIR;
+  const savedKind = process.env.CHAMBER_EMBEDDER;
+  delete process.env.CHAMBER_EMBEDDER;
+  try {
+    // The real script, through the real embed call.
+    for (const [what, dir, detail] of [
+      ["a symlink loop as the weights file", loop, "cannot read "],
+      ["a directory as the weights file", notAFile, "model_quantized.onnx is not a regular file"],
+    ] as const) {
+      process.env.CHAMBER_MINILM_DIR = dir;
+      resetMinilmProbe();
+      const err = thrownBy(() => embedMinilm("a sentence"));
+      assert(err instanceof MinilmIntegrityError, `${what}: the embed call did not refuse: ${String(err)}`);
+      assert(err.message.includes(detail), `${what}: the script's own line is not in the message: ${err.message}`);
+      covers(what, err.message);
+    }
+    // Only the exit code decides.
+    delete process.env.CHAMBER_MINILM_DIR;
+    process.env.CHAMBER_PYTHON = stub(3, "something that says nothing about reading");
+    resetMinilmProbe();
+    const exit3 = thrownBy(() => embedMinilm("a sentence"));
+    assert(exit3 instanceof MinilmIntegrityError, `exit 3 with any text is a refusal: ${String(exit3)}`);
+    process.env.CHAMBER_PYTHON = stub(1, "cannot read /x/model_quantized.onnx (Permission denied)");
+    resetMinilmProbe();
+    const exit1 = thrownBy(() => embedMinilm("a sentence"));
+    assert(
+      exit1 instanceof Error && !(exit1 instanceof MinilmIntegrityError) && exit1.message.includes("embed_minilm failed (1)"),
+      `exit 1 with a "cannot read" line is not a refusal: ${String(exit1)}`,
+    );
+  } finally {
+    if (savedPython === undefined) delete process.env.CHAMBER_PYTHON;
+    else process.env.CHAMBER_PYTHON = savedPython;
+    if (savedDir === undefined) delete process.env.CHAMBER_MINILM_DIR;
+    else process.env.CHAMBER_MINILM_DIR = savedDir;
+    if (savedKind !== undefined) process.env.CHAMBER_EMBEDDER = savedKind;
+    resetMinilmProbe();
+    for (const dir of [loop, notAFile, stubs]) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ─── the 0.2.2 changelog covers the audit fixes ─────────────────────────────
+
+test("config", "the 0.2.2 changelog has an entry for each of the four audit fixes, and no longer says the Telegram loop waits a fixed 3 s", () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+  const section = changelog.slice(changelog.indexOf("## 0.2.2"), changelog.indexOf("## 0.2.1"));
+  const fixedAt = section.indexOf("### Fixed");
+  const changedAt = section.indexOf("### Changed");
+  assert(fixedAt > 0 && changedAt > fixedAt, "the 0.2.2 section of CHANGELOG.md does not have ### Fixed and then ### Changed");
+  const fixed = section.slice(fixedAt, changedAt);
+  const changed = section.slice(changedAt);
+  for (const [heading, words] of [
+    ["**Text from the network and from children is shown from a closed set.**", ["U+202E", "\\uXXXX", "U+200D"]],
+    ["**The Telegram gateway prints nothing from the network raw, and backs off.**", ["not JSON", "five minutes", "retry_after", "300 characters"]],
+    ["**A refusal's advice fits an unreadable model file too.**", ["could not be read", "exit code"]],
+  ] as const) {
+    assert(fixed.includes(heading), `CHANGELOG.md 0.2.2 / Fixed does not have: ${heading}`);
+    const entry = fixed.slice(fixed.indexOf(heading));
+    for (const word of words) assert(entry.includes(word), `the entry ${heading} does not mention ${word}`);
+  }
+  const healthcheck = "**The HTTP server image has a healthcheck.**";
+  assert(changed.includes(healthcheck), `CHANGELOG.md 0.2.2 / Changed does not have: ${healthcheck}`);
+  for (const word of ["deploy/Dockerfile", "HEALTHCHECK", "/health", "docker-compose.yml"]) {
+    assert(changed.slice(changed.indexOf(healthcheck)).includes(word), `the healthcheck entry does not mention ${word}`);
+  }
+  assert(!section.includes("waits 3 s as it does after an error"), "the Telegram entry above still says the loop waits a fixed 3 s");
+});
+
+// ─── the embed-script spawns in the harness use the interpreter the suite was told to use ──
+
+test("config", "runEmbedScript runs CHAMBER_PYTHON, not whatever python3 the PATH offers", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-fakepy-"));
+  const saved = process.env.CHAMBER_PYTHON;
+  try {
+    const fake = join(dir, "fake-python");
+    writeFileSync(fake, '#!/bin/sh\necho "fake-python $*"\nexit 0\n');
+    chmodSync(fake, 0o755);
+    process.env.CHAMBER_PYTHON = fake;
+    const r = runEmbedScript(null, ["a sentence"]);
+    assert(r.stdout.startsWith("fake-python "), `runEmbedScript did not run CHAMBER_PYTHON (exit ${r.status}): ${r.stdout}${r.stderr}`);
+    assert(r.status === 0, `the fake interpreter exited ${r.status}: ${r.stderr}`);
+  } finally {
+    if (saved === undefined) delete process.env.CHAMBER_PYTHON;
+    else process.env.CHAMBER_PYTHON = saved;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("config", "no spawn in the harness names a bare python3", () => {
+  const source = readFileSync(fileURLToPath(import.meta.url), "utf8");
+  // Built from two pieces so this test's own text does not match it.
+  const bare = new RegExp('spawn(?:Sync)?\\(\\s*"python' + '3"', "g");
+  const lines = [...source.matchAll(bare)].map((m) => source.slice(0, m.index).split("\n").length);
+  assert(lines.length === 0, `harness.ts spawns a bare python3 at line(s) ${lines.join(", ")}: use embedPython()`);
+});
+
+// ─── the plugin's launcher builds Chamber's arguments ───────────────────────
+
+function launcherArgv(notes: string, exclude: string, platform: string): string[] {
+  const built = launcher.buildArgs({ notes, exclude, platform });
+  assert("argv" in built, `buildArgs refused ${JSON.stringify(notes)} on ${platform}: ${"refuse" in built ? built.refuse : ""}`);
+  return built.argv;
+}
+
+function launcherRefusal(notes: string, exclude: string, platform: string): string {
+  const built = launcher.buildArgs({ notes, exclude, platform });
+  assert("refuse" in built, `buildArgs accepted ${JSON.stringify(notes)} / ${JSON.stringify(exclude)} on ${platform}: ${JSON.stringify(built)}`);
+  assert(built.refuse.startsWith("chamber: "), `a refusal does not start with "chamber: ": ${built.refuse}`);
+  assert(built.refuse.includes("/plugin configure chamber@chamber"), `a refusal does not name /plugin configure chamber@chamber: ${built.refuse}`);
+  return built.refuse;
+}
+
+test("config", "the launcher passes a notes folder on macOS and Linux as one argument, whatever characters it has", () => {
+  for (const platform of ["darwin", "linux"]) {
+    for (const [what, notes] of [
+      ["a space", "/Users/a b/Notes x"],
+      ["quotes", `/Users/o'brien/"q"`],
+      ["percent and dollar signs", "/tmp/100%/$HOME/%PATH%"],
+      ["unicode", "/Users/ü ñ/笔记/\u{1f4d3}"],
+      ["a backslash", "/tmp/a\\b"],
+      ["a home folder", "~"],
+      ["a folder under home", "~/My Notes"],
+    ] as const) {
+      const argv = launcherArgv(notes, "", platform);
+      assert(JSON.stringify(argv) === JSON.stringify(["mcp", "--notes", notes]), `${what} on ${platform}: ${JSON.stringify(argv)}`);
+    }
+  }
+});
+
+test("config", "the launcher passes a notes folder on Windows as one argument, whatever characters it has", () => {
+  for (const [what, notes] of [
+    ["a space", "C:\\Users\\a b\\Notes x"],
+    ["quotes", `C:\\Users\\o'brien\\"q"`],
+    ["percent and dollar signs", "D:\\100%\\%PATH%\\$x"],
+    ["forward slashes", "C:/Users/forward slash/notes"],
+    ["a UNC share", "\\\\srv\\share\\a b"],
+    ["unicode", "C:\\Users\\ü ñ\\笔记"],
+    ["a home folder", "~"],
+    ["a folder under home", "~/My Notes"],
+  ] as const) {
+    const argv = launcherArgv(notes, "", "win32");
+    assert(JSON.stringify(argv) === JSON.stringify(["mcp", "--notes", notes]), `${what}: ${JSON.stringify(argv)}`);
+  }
+});
+
+test("config", "the launcher turns the comma list into one --exclude per folder, trimmed, with empty items dropped", () => {
+  for (const platform of ["darwin", "win32"]) {
+    const notes = platform === "win32" ? "C:\\n" : "/n";
+    for (const [exclude, items] of [
+      ["", []],
+      ["   ", []],
+      [",,,", []],
+      ["a", ["a"]],
+      ["a b,c", ["a b", "c"]],
+      [" .obsidian , *sync-conflict* ,, attachments ", [".obsidian", "*sync-conflict*", "attachments"]],
+      ["ü ñ,笔记", ["ü ñ", "笔记"]],
+      [`a"b,%PATH%`, [`a"b`, "%PATH%"]],
+    ] as const) {
+      const want = ["mcp", "--notes", notes, ...items.flatMap((item) => ["--exclude", item])];
+      const argv = launcherArgv(notes, exclude, platform);
+      assert(JSON.stringify(argv) === JSON.stringify(want), `${JSON.stringify(exclude)} on ${platform}: ${JSON.stringify(argv)}, wanted ${JSON.stringify(want)}`);
+    }
+  }
+});
+
+test("config", "the launcher refuses a notes folder Chamber would resolve against the wrong directory, and names /plugin configure", () => {
+  for (const notes of ["", "   "]) {
+    for (const platform of ["darwin", "win32"]) {
+      assert(launcherRefusal(notes, "", platform).includes("no notes folder is set"), `${JSON.stringify(notes)} on ${platform}: the refusal does not say no folder is set`);
+    }
+  }
+  for (const [notes, platform] of [
+    ["rel/notes", "darwin"],
+    ["./notes", "linux"],
+    ["../notes", "darwin"],
+    ["notes", "darwin"],
+    ["~bob/notes", "darwin"],
+    ["C:\\Users\\x", "darwin"],
+    ["rel\\notes", "win32"],
+    ["C:notes", "win32"],
+    ["notes", "win32"],
+    ["~bob\\notes", "win32"],
+    ["-x", "darwin"],
+  ] as const) {
+    const refusal = launcherRefusal(notes, "", platform);
+    assert(refusal.includes("is not an absolute path") && refusal.includes(JSON.stringify(notes)), `${notes} on ${platform}: ${refusal}`);
+  }
+  for (const exclude of ["-x", "a,-b", " -c"]) {
+    assert(launcherRefusal("/n", exclude, "darwin").includes('starts with "-"'), `${JSON.stringify(exclude)} was not refused for its leading "-"`);
+  }
+});
+
+test("config", "tsc and eslint both cover the plugin's JavaScript", () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const tsconfig = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8")) as {
+    include: string[];
+    compilerOptions: { allowJs?: boolean; checkJs?: boolean };
+  };
+  assert(tsconfig.include.includes("plugin/**/*.mjs"), "tsconfig.json does not include plugin/**/*.mjs");
+  assert(tsconfig.compilerOptions.allowJs === true && tsconfig.compilerOptions.checkJs === true, "tsconfig.json does not type-check JavaScript");
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { scripts: Record<string, string> };
+  assert(/^eslint\b.*\bplugin\b/.test(pkg.scripts["lint"] ?? ""), `the lint script does not lint plugin/: ${pkg.scripts["lint"]}`);
+});
+
+// ─── the plugin's launcher finds npm, starts Chamber and hands over stdio ───
+
+const LAUNCHER_DIR = fileURLToPath(new URL("../plugin/", import.meta.url));
+const LAUNCHER_SPEC = "@bu7umaid/chamber@0.2.2";
+
+// Stands in for npm's npx-cli.js. It prints what it was run with and does what
+// FAKE_MODE says, so the launcher's own behaviour is the only variable.
+const FAKE_NPX_CLI = `
+const mode = process.env.FAKE_MODE ?? "argv";
+const say = (stream, text, then) => stream.write(text, then);
+if (mode === "argv") {
+  say(process.stderr, "fake-npx execPath " + process.execPath + "\\n");
+  say(process.stdout, "FAKE-NPX " + JSON.stringify(process.argv.slice(1)) + "\\n");
+} else if (mode === "cwd") {
+  say(process.stdout, "CWD " + process.cwd() + "\\n");
+} else if (mode === "exit3") {
+  process.exit(3);
+} else if (mode === "sigkill") {
+  process.kill(process.pid, "SIGKILL");
+} else if (mode === "wait") {
+  for (const [name, code] of [["SIGTERM", 10], ["SIGINT", 11], ["SIGHUP", 12]]) {
+    process.on(name, () => say(process.stdout, "GOT " + name + "\\n", () => process.exit(code)));
+  }
+  say(process.stdout, "READY " + process.pid + "\\n");
+  setTimeout(() => process.exit(99), 15000);
+}
+`;
+
+interface LauncherFixture {
+  dir: string;
+  fake: string;
+  driver: string;
+  optionsFile: string;
+}
+
+/**
+ * A fake npx-cli.js, and a driver that imports launcher.mjs and calls main()
+ * with the options in a JSON file. main()'s options exist for this: the file
+ * plugin.json runs passes none, and nothing in the environment can set them.
+ */
+function launcherFixture(): LauncherFixture {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-launcher-"));
+  const fake = join(dir, "fake npx-cli.js");
+  writeFileSync(fake, FAKE_NPX_CLI);
+  const driver = join(dir, "driver.mjs");
+  writeFileSync(
+    driver,
+    [
+      'import { readFileSync } from "node:fs";',
+      `import { main } from ${JSON.stringify(pathToFileURL(join(LAUNCHER_DIR, "launcher.mjs")).href)};`,
+      'main(JSON.parse(readFileSync(process.argv[2], "utf8")));',
+      "",
+    ].join("\n"),
+  );
+  return { dir, fake, driver, optionsFile: join(dir, "options.json") };
+}
+
+function runLauncher(fx: LauncherFixture, options: object, mode: string): { status: number | null; stdout: string; stderr: string } {
+  writeFileSync(fx.optionsFile, JSON.stringify(options));
+  const r = spawnSync(process.execPath, [fx.driver, fx.optionsFile], {
+    encoding: "utf8",
+    timeout: 30_000,
+    env: { ...process.env, FAKE_MODE: mode },
+  });
+  assert(r.error === undefined, `the launcher did not run: ${r.error}`);
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+test("config", "the launcher finds npx-cli.js in each Node layout, and refuses with every place it looked when it is not there", () => {
+  const present = (want: string) => (path: string): boolean => path === want;
+  for (const [what, platform, execPath, want] of [
+    ["the nodejs.org tarball, nvm and fnm", "linux", "/home/me/.nvm/versions/node/v24.22.1/bin/node", "/home/me/.nvm/versions/node/v24.22.1/lib/node_modules/npm/bin/npx-cli.js"],
+    ["the macOS installer", "darwin", "/usr/local/bin/node", "/usr/local/lib/node_modules/npm/bin/npx-cli.js"],
+    ["Homebrew, which keeps npm in libexec", "darwin", "/opt/homebrew/Cellar/node/26.12.1/bin/node", "/opt/homebrew/Cellar/node/26.12.1/libexec/lib/node_modules/npm/bin/npx-cli.js"],
+    ["the Windows installer", "win32", "C:\\Program Files\\nodejs\\node.exe", "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npx-cli.js"],
+    ["the Windows zip", "win32", "D:\\tools\\node-v24.22.1-win-x64\\node.exe", "D:\\tools\\node-v24.22.1-win-x64\\node_modules\\npm\\bin\\npx-cli.js"],
+  ] as const) {
+    const found = launcher.findNpxCli({ execPath, platform, isFile: present(want) });
+    assert("path" in found && found.path === want, `${what}: ${JSON.stringify(found)}, wanted ${want}`);
+    const missing = launcher.findNpxCli({ execPath, platform, isFile: () => false });
+    assert("refuse" in missing, `${what}: found a file that is not there`);
+    for (const candidate of launcher.npxCliCandidates(execPath, platform)) {
+      assert(missing.refuse.includes(candidate), `${what}: the refusal does not name ${candidate}: ${missing.refuse}`);
+    }
+  }
+  // The other platform's layout is not looked at.
+  const wrong = launcher.findNpxCli({ execPath: "C:\\Program Files\\nodejs\\node.exe", platform: "win32", isFile: present("C:\\Program Files\\lib\\node_modules\\npm\\bin\\npx-cli.js") });
+  assert("refuse" in wrong, "a Windows node was matched to the lib/node_modules layout");
+});
+
+test("config", "npm is where the launcher looks for the node that runs this harness", () => {
+  const found = launcher.findNpxCli({ execPath: process.execPath, platform: process.platform, isFile: existsSync });
+  assert("path" in found, `${"refuse" in found ? found.refuse : ""}`);
+});
+
+test("config", "the launcher runs npx-cli.js with the node that runs it, hands over stdout untouched, and passes each argument whole", () => {
+  const fx = launcherFixture();
+  try {
+    const wrapper = join(fx.dir, "node wrapper");
+    const marker = join(fx.dir, "wrapper-ran");
+    writeFileSync(wrapper, `#!/bin/sh\necho ran >> '${marker}'\nexec '${process.execPath}' "$@"\n`);
+    chmodSync(wrapper, 0o755);
+    const notes = `/tmp/x y/"q" 100%/ü 笔记`;
+    for (const [exclude, flags] of [
+      ["a b,c", ["--exclude", "a b", "--exclude", "c"]],
+      ["", []],
+    ] as const) {
+      const args = [LAUNCHER_SPEC, "--notes", notes, "--exclude", exclude];
+      const want = `FAKE-NPX ${JSON.stringify([fx.fake, "-y", LAUNCHER_SPEC, "mcp", "--notes", notes, ...flags])}\n`;
+      const r = runLauncher(fx, { args, npxCli: fx.fake }, "argv");
+      assert(r.status === 0, `exit ${r.status}: ${r.stderr}`);
+      assert(r.stdout === want, `stdout is not exactly the child's:\n${r.stdout}\nwanted:\n${want}`);
+      assert(r.stderr === `fake-npx execPath ${process.execPath}\n`, `stderr is not exactly the child's: ${JSON.stringify(r.stderr)}`);
+    }
+    // A host that left out the argument for an unset list leaves `--exclude` last with nothing after it: no flag, not an error.
+    const dangling = runLauncher(fx, { args: [LAUNCHER_SPEC, "--notes", notes, "--exclude"], npxCli: fx.fake }, "argv");
+    assert(
+      dangling.status === 0 && dangling.stdout === `FAKE-NPX ${JSON.stringify([fx.fake, "-y", LAUNCHER_SPEC, "mcp", "--notes", notes])}\n`,
+      `a trailing --exclude with no value: exit ${dangling.status}, stdout ${JSON.stringify(dangling.stdout)}: ${dangling.stderr}`,
+    );
+    // execPath is spawned, not whatever `node` the PATH offers.
+    const viaWrapper = runLauncher(fx, { args: [LAUNCHER_SPEC, "--notes", notes, "--exclude", ""], npxCli: fx.fake, execPath: wrapper }, "argv");
+    assert(viaWrapper.status === 0, `exit ${viaWrapper.status}: ${viaWrapper.stderr}`);
+    assert(existsSync(marker), "the launcher did not spawn the execPath it was given");
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("config", "the launcher starts Chamber from the home folder, so a Chamber clone it is run inside cannot supply the local copy", () => {
+  const fx = launcherFixture();
+  try {
+    // The session's working directory is a folder whose package.json is Chamber's, as a clone's is.
+    const clone = join(fx.dir, "a chamber clone");
+    mkdirSync(clone);
+    writeFileSync(join(clone, "package.json"), JSON.stringify({ name: "@bu7umaid/chamber", version: "0.0.0-local" }));
+    writeFileSync(fx.optionsFile, JSON.stringify({ args: [LAUNCHER_SPEC, "--notes", "/n", "--exclude", ""], npxCli: fx.fake }));
+    const r = spawnSync(process.execPath, [fx.driver, fx.optionsFile], {
+      encoding: "utf8",
+      timeout: 30_000,
+      cwd: clone,
+      env: { ...process.env, FAKE_MODE: "cwd" },
+    });
+    assert(r.error === undefined && r.status === 0, `exit ${r.status}: ${r.error} ${r.stderr}`);
+    const seen = r.stdout.replace(/^CWD /, "").trim();
+    assert(realpathSync(seen) === realpathSync(homedir()), `npx ran in ${seen}, wanted the home folder ${homedir()}`);
+    assert(realpathSync(seen) !== realpathSync(clone), "npx ran in the session's working directory");
+    // A home folder that is gone: Node blames the executable, so the launcher names the folder.
+    const gone = join(fx.dir, "no such home");
+    const missing = runLauncher(fx, { args: [LAUNCHER_SPEC, "--notes", "/n", "--exclude", ""], npxCli: fx.fake, cwd: gone }, "cwd");
+    assert(missing.status === 1 && missing.stdout === "", `a missing start folder: exit ${missing.status}, stdout ${JSON.stringify(missing.stdout)}`);
+    assert(missing.stderr.includes(JSON.stringify(gone)), `the error does not name the folder: ${missing.stderr}`);
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("config", "the launcher exits with the child's code, and 128 plus the signal when the child is killed", () => {
+  const fx = launcherFixture();
+  try {
+    const args = [LAUNCHER_SPEC, "--notes", "/n", "--exclude", ""];
+    const three = runLauncher(fx, { args, npxCli: fx.fake }, "exit3");
+    assert(three.status === 3 && three.stdout === "", `exit ${three.status}, stdout ${JSON.stringify(three.stdout)}`);
+    const killed = runLauncher(fx, { args, npxCli: fx.fake }, "sigkill");
+    assert(killed.status === 137 && killed.stdout === "", `a child killed by SIGKILL: exit ${killed.status}, wanted 137`);
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("config", "the launcher passes SIGTERM and SIGINT to the child, a SIGHUP as SIGTERM, and exits with the code the child chose", async () => {
+  const fx = launcherFixture();
+  try {
+    // npm forwards only SIGINT and SIGTERM to the package it runs, so a hangup must reach npx as SIGTERM.
+    for (const [signal, code, seen] of [
+      ["SIGTERM", 10, "SIGTERM"],
+      ["SIGINT", 11, "SIGINT"],
+      ["SIGHUP", 10, "SIGTERM"],
+    ] as const) {
+      writeFileSync(fx.optionsFile, JSON.stringify({ args: [LAUNCHER_SPEC, "--notes", "/n", "--exclude", ""], npxCli: fx.fake }));
+      const launcherProcess = spawn(process.execPath, [fx.driver, fx.optionsFile], {
+        env: { ...process.env, FAKE_MODE: "wait" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      launcherProcess.stdout.on("data", (d: Buffer) => (stdout += d.toString("utf8")));
+      launcherProcess.stderr.on("data", (d: Buffer) => (stderr += d.toString("utf8")));
+      const closed = new Promise<number | null>((ok) => launcherProcess.once("close", (c) => ok(c)));
+      let childPid = 0;
+      try {
+        const started = Date.now();
+        while (!/^READY (\d+)\n/.test(stdout)) {
+          assert(Date.now() - started < 10_000, `the child never said READY: ${stdout}${stderr}`);
+          await new Promise<void>((ok) => setTimeout(ok, 20));
+        }
+        childPid = Number(/^READY (\d+)\n/.exec(stdout)![1]);
+        launcherProcess.kill(signal);
+        const exit = await Promise.race([closed, new Promise<string>((ok) => setTimeout(() => ok("timeout"), 10_000))]);
+        assert(exit === code, `${signal}: the launcher exited ${exit}, wanted ${code} (the child's code); stdout ${JSON.stringify(stdout)} stderr ${JSON.stringify(stderr)}`);
+        assert(stdout === `READY ${childPid}\nGOT ${seen}\n`, `${signal}: stdout is ${JSON.stringify(stdout)}`);
+        assert(stderr === "", `${signal}: the launcher wrote to stderr: ${JSON.stringify(stderr)}`);
+      } finally {
+        launcherProcess.kill("SIGKILL");
+        if (childPid !== 0) {
+          try {
+            process.kill(childPid, "SIGKILL");
+          } catch {
+            // already gone
+          }
+        }
+      }
+    }
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("config", "the launcher writes only to stderr when it refuses, and exits 1 for a bad value and 2 for bad usage", () => {
+  const entry = join(LAUNCHER_DIR, "launch.mjs");
+  for (const [args, status, says] of [
+    [[LAUNCHER_SPEC, "--notes", "rel/notes", "--exclude", ""], 1, "/plugin configure chamber@chamber"],
+    [[LAUNCHER_SPEC, "--notes", "", "--exclude", ""], 1, "no notes folder is set"],
+    [[LAUNCHER_SPEC, "--notes", "/n", "--exclude", "-x"], 1, 'starts with "-"'],
+    [[], 2, "usage: launch.mjs"],
+    [[LAUNCHER_SPEC, "--nope", "x"], 2, "usage: launch.mjs"],
+    [[LAUNCHER_SPEC, "--notes"], 1, "no notes folder is set"],
+    [["--notes", "/n"], 2, "usage: launch.mjs"],
+  ] as const) {
+    const r = spawnSync(process.execPath, [entry, ...args], { encoding: "utf8", timeout: 30_000 });
+    assert(r.status === status, `${JSON.stringify(args)}: exit ${r.status}, wanted ${status}: ${r.stderr}`);
+    assert(r.stdout === "", `${JSON.stringify(args)}: wrote to stdout: ${JSON.stringify(r.stdout)}`);
+    assert(r.stderr.includes(says), `${JSON.stringify(args)}: stderr lacks ${says}: ${r.stderr}`);
+  }
+  const fx = launcherFixture();
+  try {
+    const args = [LAUNCHER_SPEC, "--notes", "/n", "--exclude", ""];
+    const noNpm = runLauncher(fx, { args, execPath: "/nonexistent/prefix/bin/node", platform: "darwin" }, "argv");
+    assert(noNpm.status === 1 && noNpm.stdout === "", `no npm: exit ${noNpm.status}, stdout ${JSON.stringify(noNpm.stdout)}`);
+    assert(noNpm.stderr.includes("npm is not installed next to this node") && noNpm.stderr.includes("/nonexistent/prefix/lib/node_modules/npm/bin/npx-cli.js"), noNpm.stderr);
+    const noNode = runLauncher(fx, { args, execPath: "/nonexistent/prefix/bin/node", npxCli: fx.fake }, "argv");
+    assert(noNode.status === 1 && noNode.stdout === "", `no node: exit ${noNode.status}, stdout ${JSON.stringify(noNode.stdout)}`);
+    assert(noNode.stderr.includes("could not start npx") && noNode.stderr.includes("ENOENT"), noNode.stderr);
+    // A spec that starts with "-" would be read by npx as one of its own options, so it is a usage error. Through the driver, with the fake: the real entry would go on to run npx.
+    const dashSpec = runLauncher(fx, { args: ["--package=other", "--notes", "/n", "--exclude", ""], npxCli: fx.fake }, "argv");
+    assert(
+      dashSpec.status === 2 && dashSpec.stdout === "" && dashSpec.stderr.includes("usage: launch.mjs"),
+      `a spec that starts with "-": exit ${dashSpec.status}, stdout ${JSON.stringify(dashSpec.stdout)}, stderr ${JSON.stringify(dashSpec.stderr)}`,
+    );
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+// ─── plugin.json starts Chamber through the launcher ────────────────────────
+
+interface PluginManifest {
+  version: string;
+  userConfig: Record<string, { type?: string; title?: string; required?: boolean; multiple?: boolean }>;
+  mcpServers: Record<string, { command: string; args: string[] }>;
+}
+
+function readPluginManifest(): PluginManifest {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  return JSON.parse(readFileSync(join(root, "plugin", ".claude-plugin", "plugin.json"), "utf8")) as PluginManifest;
+}
+
+test("config", "plugin.json asks for the notes folder and the folders to skip, and runs node on the launcher, not npx", () => {
+  const plugin = readPluginManifest();
+  const notes = plugin.userConfig["notes"];
+  assert(notes?.type === "directory" && notes.required === true, `userConfig.notes: ${JSON.stringify(notes)}`);
+  const exclude = plugin.userConfig["exclude"];
+  assert(
+    exclude?.type === "string" && exclude.multiple === true && exclude.required === false && exclude.title === "Folders to skip",
+    `userConfig.exclude: ${JSON.stringify(exclude)}`,
+  );
+  const server = plugin.mcpServers["chamber"];
+  assert(server?.command === "node", `the server command is ${server?.command}: a bare npx is an npx.cmd shim on native Windows, which Claude Code cannot start`);
+  const spec = server.args[1] ?? "";
+  assert(/^@bu7umaid\/chamber@\d+\.\d+\.\d+$/.test(spec), `the second argument is not a pinned npm spec: ${spec}`);
+  assert(
+    JSON.stringify(server.args) === JSON.stringify(["${CLAUDE_PLUGIN_ROOT}/launch.mjs", spec, "--notes", "${user_config.notes}", "--exclude", "${user_config.exclude}"]),
+    `the server arguments are not the launcher's contract: ${JSON.stringify(server.args)}`,
+  );
+});
+
+test("config", "the arguments plugin.json spells reach Chamber whole: a path with spaces, an unset list as an empty string, a list comma-joined", () => {
+  const plugin = readPluginManifest();
+  const server = plugin.mcpServers["chamber"];
+  assert(server !== undefined, "plugin.json has no chamber server");
+  const fx = launcherFixture();
+  try {
+    // Claude Code 2.1.310 substitutes an unset optional string with "" (argv
+    // recorded by a probe plugin), joins a `multiple` list with "," into one
+    // argument, and passes a path with spaces as one argument.
+    for (const [notes, exclude, flags] of [
+      ["/tmp/my notes/vault", "", []],
+      ["~/Notes", "a b,c", ["--exclude", "a b", "--exclude", "c"]],
+    ] as const) {
+      const args = server.args.map((a) =>
+        a
+          .replace("${CLAUDE_PLUGIN_ROOT}", () => LAUNCHER_DIR.replace(/\/$/, ""))
+          .replace("${user_config.notes}", () => notes)
+          .replace("${user_config.exclude}", () => exclude),
+      );
+      assert(args[0] === join(LAUNCHER_DIR, "launch.mjs") && existsSync(args[0]), `the launcher plugin.json names is not a file: ${args[0]}`);
+      const r = runLauncher(fx, { args: args.slice(1), npxCli: fx.fake }, "argv");
+      const want = `FAKE-NPX ${JSON.stringify([fx.fake, "-y", args[1], "mcp", "--notes", notes, ...flags])}\n`;
+      assert(r.status === 0 && r.stdout === want, `exit ${r.status}, stdout ${JSON.stringify(r.stdout)}, wanted ${JSON.stringify(want)}: ${r.stderr}`);
+    }
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+// ─── the docs say how the plugin updates, what a second server means, and how Codex is set up ──
+
+test("config", "README, the skill and the CHANGELOG explain updates, the duplicate server, the launcher and Codex", () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const readme = readFileSync(join(root, "README.md"), "utf8");
+  const skill = readFileSync(join(root, "plugin", "skills", "chamber-check", "SKILL.md"), "utf8");
+  const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+  for (const [file, text, needles] of [
+    [
+      "README.md",
+      readme,
+      [
+        "claude plugin update chamber@chamber",
+        "Enable auto-update",
+        "claude mcp remove chamber",
+        "codex mcp add chamber",
+        "[mcp_servers.chamber]",
+        "startup_timeout_sec = 60",
+        "https://developers.openai.com/codex/mcp",
+        "/plugin configure chamber@chamber",
+      ],
+    ],
+    ["the skill", skill, ["claude mcp remove chamber", "claude plugin update chamber@chamber", "codex mcp add chamber"]],
+  ] as const) {
+    for (const needle of needles) assert(text.includes(needle), `${file} does not say: ${needle}`);
+  }
+  assert(!readme.includes("no `--exclude`"), "README.md still says the plugin takes no --exclude");
+  const unreleased = /^## Unreleased\n([\s\S]*?)^## /m.exec(changelog)?.[1] ?? "";
+  for (const needle of ["plugin/launch.mjs", "windows-latest", "/plugin configure chamber@chamber", "folders to skip"]) {
+    assert(unreleased.includes(needle), `CHANGELOG.md Unreleased does not mention: ${needle}`);
+  }
+});
+
+// ─── CI starts the plugin in Claude Code on Windows ─────────────────────────
+
+test("config", "CI starts the plugin in Claude Code on windows-latest, from fresh npm directories, outside the checkout", () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const lines = readFileSync(join(root, ".github", "workflows", "ci.yml"), "utf8").split("\n");
+  const start = lines.indexOf("  plugin-windows:");
+  assert(start >= 0, "the workflow has no plugin-windows job");
+  let end = start + 1;
+  while (end < lines.length && !/^ {0,2}\S/.test(lines[end] ?? "")) end += 1;
+  const job = lines.slice(start, end).join("\n");
+  for (const [what, needle] of [
+    ["runs on Windows", "runs-on: windows-latest"],
+    ["a fresh npm prefix", "NPM_CONFIG_PREFIX="],
+    ["a fresh npm cache", "NPM_CONFIG_CACHE="],
+    ["a fresh npm user config", "NPM_CONFIG_USERCONFIG="],
+    ["a fresh Claude Code config", "CLAUDE_CONFIG_DIR="],
+    ["the marketplace added from the checkout", 'claude plugin marketplace add "$GITHUB_WORKSPACE"'],
+    ["the plugin installed", "claude plugin install chamber@chamber"],
+    ["the plugin configured", "claude plugin configure chamber@chamber --values-stdin"],
+    ["a notes folder with a space in its name", 'notes="$RUNNER_TEMP/my notes"'],
+    ["the server listed", "claude mcp list"],
+    ["the launcher named in the list", "*launch.mjs*Connected)"],
+    ["the pin read out of plugin.json", "mcpServers.chamber.args[1]"],
+    ["the unpacked package checked for a link", "stat.isSymbolicLink()"],
+    ["the unpacked package compared with the pin", "if (got !== want)"],
+  ] as const) {
+    assert(job.includes(needle), `the plugin-windows job lacks ${what}: ${needle}`);
+  }
+  assert(/^\s+- run: npm install -g .*@anthropic-ai\/claude-code@\d+\.\d+\.\d+\s*$/m.test(job), "Claude Code is not installed at an exact version");
+  assert(!/continue-on-error|^\s+if:/m.test(job), "the plugin-windows job can pass when a step fails (continue-on-error or if:)");
+  const dirs = [...job.matchAll(/working-directory:\s*(.+)$/gm)].map((m) => m[1]);
+  assert(dirs.length >= 2 && dirs.every((d) => d === "${{ runner.temp }}/work"), `Claude Code must run outside the checkout, got working-directory ${JSON.stringify(dirs)}`);
+});
+
 // ─── cli process smoke tests ────────────────────────────────────────────────
 
 // `src/cli.ts` calls `main()` at module scope, so importing it (as every
@@ -10088,7 +18188,7 @@ test("cli", "a database that cannot be opened is redirected out loud, naming bot
   // `openChamberDb`'s first fallback is a fixed `/tmp/chamber.sqlite`. Leave
   // the machine as we found it: remove that file afterwards only if this test
   // is what brought it into being.
-  const TMP_FALLBACK = "/tmp/chamber.sqlite";
+  const TMP_FALLBACK = tmpFallbackDbPath();
   const tmpFallbackPreexisted = existsSync(TMP_FALLBACK);
   try {
     const dbPath = join(dir, "iam-a-directory");
@@ -10132,9 +18232,9 @@ test("cli", "a broken database is reported, not quietly relocated to /tmp", () =
   // the code node:sqlite stamps on *every* error it throws — so a corrupt
   // database file, or a typo in one of this repo's own `sql/*.sql` files,
   // counted as a disk failure and moved the operator's data to
-  // `/tmp/chamber.sqlite` without a word. Measured before the fix: exit 0,
-  // empty stderr, a fresh `/tmp/chamber.sqlite`. A broken database is not a
-  // broken disk, and it must never be answered by writing somewhere else.
+  // `/tmp/chamber.sqlite` without a word. A broken database must now fail
+  // closed (non-zero exit) rather than relocating to `/tmp` or silently
+  // opening an empty `:memory:` database that returns exit 0 on `verify`.
   const dir = mkdtempSync(join(tmpdir(), "chamber-corrupt-"));
   try {
     const dbFile = join(dir, "corrupt.sqlite");
@@ -10153,20 +18253,24 @@ test("cli", "a broken database is reported, not quietly relocated to /tmp", () =
       },
     );
     assert(
-      r.stderr.includes("WARNING") && r.stderr.includes(dbFile),
+      r.status !== 0,
+      `a broken database must fail closed (non-zero exit), got status=${r.status}, stdout:\n${r.stdout}\nstderr:\n${r.stderr}`,
+    );
+    assert(
+      r.stderr.includes(dbFile),
       `a broken database must be reported, naming it, got:\n${r.stderr}`,
     );
-    // Asserting on the warning rather than on the filesystem deliberately:
-    // `/tmp/chamber.sqlite` may already exist on the machine running this, so
-    // its presence proves nothing. A `/tmp` relocation would have *announced*
-    // `/tmp` — the absence of that name is the proof it did not happen.
     assert(
-      !r.stderr.includes("/tmp/chamber.sqlite"),
+      !r.stderr.includes(tmpFallbackDbPath()) && !r.stderr.includes("/tmp/chamber.sqlite"),
       `a broken database must not be answered by relocating to /tmp, got:\n${r.stderr}`,
     );
     assert(
-      r.stderr.includes(":memory:"),
-      `the warning must name where the data went instead, got:\n${r.stderr}`,
+      r.stderr.includes("refusing to fall back"),
+      `a broken database must fail closed rather than falling back to :memory:, got:\n${r.stderr}`,
+    );
+    assert(
+      !r.stdout.includes(":memory:"),
+      `stdout must not report a fallback :memory: database, got:\n${r.stdout}`,
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -11697,7 +19801,7 @@ test("cli", "the same relative database names one file regardless of cwd", () =>
 // `chamber status 2>/dev/null` a confident lie.
 test("cli", "the banner names /tmp when the data went to /tmp", () => {
   const dir = mkdtempSync(join(tmpdir(), "chamber-bannertruth-"));
-  const TMP_FALLBACK = "/tmp/chamber.sqlite";
+  const TMP_FALLBACK = tmpFallbackDbPath();
   const tmpFallbackPreexisted = existsSync(TMP_FALLBACK);
   try {
     // A directory as the database path — the same unusable-location failure
@@ -11953,7 +20057,7 @@ test("daemon", "the server treats an empty CHAMBER_DB as unset", () => {
 // after a redirect makes that line a confident lie — the same failure
 // `chamber status 2>/dev/null` had before `onRedirect` existed.
 test("daemon", "the server's startup line names /tmp when the data went to /tmp", () => {
-  const TMP_FALLBACK = "/tmp/chamber.sqlite";
+  const TMP_FALLBACK = tmpFallbackDbPath();
   const tmpFallbackPreexisted = existsSync(TMP_FALLBACK);
   withServerFixture(({ configPath, configured }) => {
     try {
@@ -12276,6 +20380,254 @@ test("cli", "chamber_ask returns the stub disclosure inside the tool result", ()
   }
 });
 
+/** A fake OpenAI-compatible server that answers every completion with `text`. */
+async function fakeModel(text: string): Promise<{ base: string; close: () => void }> {
+  const { createServer } = await import("node:http");
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: text } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1 },
+          model: "fake",
+        }),
+      );
+    });
+  });
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const port = (server.address() as { port: number }).port;
+  return { base: `http://127.0.0.1:${port}/v1`, close: () => server.close() };
+}
+
+/** Drive a live `chamber mcp` process: call chamber_ask, get the result text. */
+function mcpSession(env: NodeJS.ProcessEnv): {
+  ask: (question: string) => Promise<string>;
+  tool: (name: string, args: Record<string, unknown>) => Promise<string>;
+  stop: () => void;
+} {
+  const MCP_PATH = join(dirname(fileURLToPath(import.meta.url)), "../src/mcp_server.ts");
+  const child = spawn(process.execPath, ["--experimental-strip-types", MCP_PATH], { env });
+  let buf = "";
+  const waiting = new Map<number, (t: string) => void>();
+  child.stdout.on("data", (d: Buffer) => {
+    buf += d.toString();
+    let nl: number;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line) as {
+        id?: number;
+        result?: { content?: { text?: string }[] };
+        error?: { message?: string };
+      };
+      if (msg.id !== undefined) {
+        waiting.get(msg.id)?.(msg.result?.content?.[0]?.text ?? `ERROR ${msg.error?.message}`);
+      }
+    }
+  });
+  const send = (m: Record<string, unknown>): void => {
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...m })}\n`);
+  };
+  send({ id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "0" } } });
+  send({ method: "notifications/initialized" });
+  let next = 10;
+  const tool = (name: string, args: Record<string, unknown>): Promise<string> =>
+    new Promise((ok, fail) => {
+      const id = next++;
+      const timer = setTimeout(() => fail(new Error(`no reply to ${id}`)), 60_000);
+      waiting.set(id, (t) => {
+        clearTimeout(timer);
+        ok(t);
+      });
+      send({ id, method: "tools/call", params: { name, arguments: args } });
+    });
+  return {
+    ask: (question) => tool("chamber_ask", { question }),
+    tool,
+    stop: () => child.kill(),
+  };
+}
+
+test("cli", "prune removes a cited passage whose file was excluded and then deleted", () => {
+  // Round-5 review, through the CLI because the gap was in the CLI: a file
+  // both excluded and gone was filtered out as merely gone, so its cited
+  // passage was kept and "search --exact" still found the private text.
+  // Also VIGIL EGRESS-001: the audit entry must not carry the file's path.
+  const dir = mkdtempSync(join(tmpdir(), "chamber-prune-excl-gone-"));
+  const vault = join(dir, "vault");
+  mkdirSync(join(vault, "private"), { recursive: true });
+  writeFileSync(join(vault, "private", "passport.md"), "# P\n\n## S\n\nZebra passport code QX77.\n");
+  const cfg = join(dir, "cfg.json");
+  const dbPath = join(dir, "c.sqlite");
+  const writeCfg = (exclude: string[]): void =>
+    writeFileSync(cfg, JSON.stringify({ database: dbPath, ingest: [{ root: vault, exclude }] }));
+  writeCfg([]);
+  const env = { ...process.env, CHAMBER_CONFIG: cfg, CHAMBER_EMBEDDER: "hash" };
+  const cli = (...args: string[]): ReturnType<typeof spawnSync> =>
+    spawnSync(process.execPath, ["--experimental-strip-types", CLI_PATH, ...args], { encoding: "utf8", timeout: 60_000, env });
+  assert(cli("ingest").status === 0, "setup: ingest");
+  const db = openChamberDb(dbPath);
+  const id = (db.prepare(`SELECT id FROM vector_document WHERE source_ref LIKE 'private/passport.md#%'`).get() as { id: string }).id;
+  const snapshotHash = verifyPin(db, { kind: "vault_page", refId: id, snapshotHash: "" }).actualHash!;
+  const bel = commitBelief(db, {
+    type: "inference",
+    text: "the passport code is private",
+    sources: [{ kind: "vault_page", refId: id, snapshotHash }],
+    authorFamily: "test",
+    path: "fast",
+    requireVerifiedSupport: true,
+  });
+  assert(bel.ok, JSON.stringify(bel));
+  db.close();
+  writeCfg(["private"]);
+  rmSync(join(vault, "private", "passport.md"));
+  const pr = cli("prune", "--confirm");
+  assert(pr.status === 0, `prune failed: ${String(pr.stderr)}`);
+  const search = cli("search", "--exact", "QX77");
+  assert(/no hits/.test(String(search.stdout)), `the private text must be gone: ${String(search.stdout)}`);
+  const db2 = openChamberDb(dbPath);
+  const audit = db2.prepare(`SELECT detail_json AS d FROM audit_event WHERE action = 'evidence_pruned'`).all() as { d: string }[];
+  assert(audit.length === 1, `one evidence_pruned entry, got ${audit.length}`);
+  assert(!audit[0]!.d.includes("passport"), `the audit chain must not keep the excluded path: ${audit[0]!.d}`);
+  // Round-6 review: belief_source.pinned_ref still held "private/passport.md#p0".
+  const refs = db2.prepare(`SELECT pinned_ref AS r, pinned_root AS t FROM belief_source`).all() as { r: string | null; t: string | null }[];
+  assert(
+    refs.every((x) => !(x.r ?? "").includes("passport") && !(x.t ?? "").includes("private")),
+    `no citation may keep the excluded file's name: ${JSON.stringify(refs)}`,
+  );
+  db2.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("cli", "chamber --version prints the package version with no usable config", () => {
+  // `chamber --version` used to answer "unknown command". It must work on a
+  // machine whose config is broken — that is when someone asks what they run.
+  const dir = mkdtempSync(join(tmpdir(), "chamber-version-"));
+  const bad = join(dir, "config.json");
+  writeFileSync(bad, "{ not json");
+  const pkg = JSON.parse(
+    readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8"),
+  ) as { version: string };
+  for (const flag of ["--version", "-v", "version"]) {
+    const r = spawnSync(process.execPath, ["--experimental-strip-types", CLI_PATH, flag], {
+      encoding: "utf8",
+      timeout: 30_000,
+      env: { ...process.env, CHAMBER_CONFIG: bad },
+    });
+    assert(r.status === 0, `${flag} exited ${r.status}: ${r.stderr}`);
+    assert(r.stdout.trim() === pkg.version, `${flag} printed ${JSON.stringify(r.stdout)}, want ${pkg.version}`);
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("cli", "chamber_ask follows a config edit without a reconnect", async () => {
+  // The server copied the model settings into its environment on the first
+  // tool call and never looked again. Editing the base while a host held it
+  // open — which is how this was found, 2026-09-26 — gave ECONNREFUSED against
+  // the old address until the owner reconnected the server by hand.
+  const { env, dir } = stubAskFixture();
+  const a = await fakeModel("FROM_A The audit store is SQLite. [1]");
+  const b = await fakeModel("FROM_B The audit store is SQLite. [1]");
+  const cfg = env.CHAMBER_CONFIG!;
+  const writeCfg = (base: string): void =>
+    writeFileSync(
+      cfg,
+      `${JSON.stringify({ database: env.CHAMBER_DB, ingest: [], model: { base, name: "fake", mode: "openai" } })}\n`,
+    );
+  writeCfg(a.base);
+  const s = mcpSession(env);
+  try {
+    const first = await s.ask("what is the audit store");
+    assert(first.includes("FROM_A"), `first call must reach A:\n${first}`);
+    writeCfg(b.base);
+    const second = await s.ask("what is the audit store");
+    assert(second.includes("FROM_B"), `after the edit the same process must reach B:\n${second}`);
+  } finally {
+    s.stop();
+    a.close();
+    b.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cli", "a config broken mid-session fails chamber_ask but not the tools that need no model", async () => {
+  // Re-reading config on every call made chamber_corpus and chamber_verify
+  // fail on a config that no longer parses, though neither reaches the model
+  // (review, 2026-09-26). chamber_ask must still fail out loud.
+  const { env, dir } = stubAskFixture();
+  const s = mcpSession(env);
+  try {
+    const first = await s.tool("chamber_corpus", {});
+    assert(!first.startsWith("ERROR"), `setup: corpus works: ${first}`);
+    writeFileSync(env.CHAMBER_CONFIG!, "{ not json");
+    const corpus = await s.tool("chamber_corpus", {});
+    assert(!corpus.startsWith("ERROR") && !/not valid JSON/.test(corpus), `corpus must still answer: ${corpus}`);
+    const ask = await s.ask("what is the audit store");
+    assert(/not valid JSON/.test(ask), `ask must fail on the broken config: ${ask}`);
+  } finally {
+    s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cli", "a config broken mid-session fails chamber_check instead of dropping the config roots excludes", async () => {
+  // The check declared folders include the config ingest roots and their
+  // excludes. With the database already open, a config that no longer parses
+  // used to fall through to no folders at all; it must fail the check out loud.
+  const { env, dir } = stubAskFixture();
+  const vault = join(dir, "vault");
+  mkdirSync(join(vault, "private"), { recursive: true });
+  writeFileSync(join(vault, "notes.md"), "The audit store is SQLite.\n");
+  writeFileSync(join(vault, "private", "secret.md"), "The audit store is SQLite.\n");
+  writeFileSync(
+    env.CHAMBER_CONFIG!,
+    `${JSON.stringify({ database: env.CHAMBER_DB, ingest: [{ root: vault, exclude: ["private"] }] })}\n`,
+  );
+  const s = mcpSession(env);
+  const claim = (p: string) => ({ claims: [{ text: "The audit store is SQLite.", sources: [p] }] });
+  try {
+    const open = await s.tool("chamber_corpus", {});
+    assert(!open.startsWith("ERROR"), `setup: the database is open: ${open}`);
+    const ok = await s.tool("chamber_check", claim(join(vault, "notes.md")));
+    assert(!ok.startsWith("ERROR") && /SUPPORTED/.test(ok), `setup: a config root is a declared folder: ${ok}`);
+    const refused = await s.tool("chamber_check", claim(join(vault, "private", "secret.md")));
+    assert(/excluded by --exclude private/.test(refused), `setup: the config exclude applies: ${refused}`);
+    writeFileSync(env.CHAMBER_CONFIG!, "{ not json");
+    const broken = await s.tool("chamber_check", claim(join(vault, "notes.md")));
+    assert(/not valid JSON/.test(broken) && !/SUPPORTED|NOT_FOUND/.test(broken), `a broken config must fail the check: ${broken}`);
+    const brokenExcluded = await s.tool("chamber_check", claim(join(vault, "private", "secret.md")));
+    assert(/not valid JSON/.test(brokenExcluded) && !/SUPPORTED/.test(brokenExcluded), `an excluded note must not be judged: ${brokenExcluded}`);
+  } finally {
+    s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cli", "an explicit CHAMBER_API_BASE still outranks a config edit", async () => {
+  const { env, dir } = stubAskFixture();
+  const a = await fakeModel("FROM_A The audit store is SQLite. [1]");
+  const b = await fakeModel("FROM_B The audit store is SQLite. [1]");
+  writeFileSync(
+    env.CHAMBER_CONFIG!,
+    `${JSON.stringify({ database: env.CHAMBER_DB, ingest: [], model: { base: b.base, name: "fake", mode: "openai" } })}\n`,
+  );
+  const s = mcpSession({ ...env, CHAMBER_API_BASE: a.base });
+  try {
+    const first = await s.ask("what is the audit store");
+    assert(first.includes("FROM_A"), `the operator's env must win over config:\n${first}`);
+    const again = await s.ask("what is the audit store");
+    assert(again.includes("FROM_A"), `and keep winning on later calls:\n${again}`);
+  } finally {
+    s.stop();
+    a.close();
+    b.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("pins", "a real model's answer carries no stub disclosure", () => {
   // The other half, and the one that keeps the disclosure from becoming
   // decoration: it must be absent when a model actually spoke. Without this,
@@ -12297,6 +20649,2011 @@ test("pins", "a real model's answer carries no stub disclosure", () => {
     !!unknown && unknown.includes("UNKNOWN MODEL"),
     "an unrecorded provenance must disclose, not fall through to silence",
   );
+});
+
+// ─── MODEL TIMEOUT (src/model.ts, CHAMBER_MODEL_TIMEOUT_MS) ──────────────────
+
+type ModelStep = "silent" | "partial" | "answer";
+
+/**
+ * A fake OpenAI-compatible server whose behaviour is scripted per request.
+ *
+ * `silent` accepts the request and never answers. `partial` sends the status
+ * line and part of a JSON body and then stalls, which is a different failure:
+ * `fetch()` resolves, and only reading the body hangs. `answer` replies. A
+ * request past the end of the script gets `answer`.
+ */
+async function scriptedModel(
+  script: ModelStep[],
+  answerText = "scripted answer",
+): Promise<{ base: string; requests: () => number; close: () => void }> {
+  const { createServer } = await import("node:http");
+  let seen = 0;
+  const server = createServer((req, res) => {
+    const step: ModelStep = script[seen] ?? "answer";
+    seen++;
+    req.resume();
+    if (step === "silent") return;
+    req.on("end", () => {
+      if (step === "partial") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.write('{"choices":[{"message":{"content":"par');
+        return;
+      }
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: answerText } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1 },
+          model: "fake",
+        }),
+      );
+    });
+  });
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const port = (server.address() as { port: number }).port;
+  return {
+    base: `http://127.0.0.1:${port}/v1`,
+    requests: () => seen,
+    close: () => {
+      server.closeAllConnections();
+      server.close();
+    },
+  };
+}
+
+/** Set environment variables for the duration of `fn`; `undefined` deletes. */
+function withEnv<T>(vars: Record<string, string | undefined>, fn: () => T): T {
+  const saved = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(vars)) {
+    saved.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    return fn();
+  } finally {
+    for (const [key, prev] of saved) {
+      if (prev === undefined) delete process.env[key];
+      else process.env[key] = prev;
+    }
+  }
+}
+
+/** Set environment variables for the duration of `fn`; `undefined` deletes. */
+async function withEnvAsync<T>(
+  vars: Record<string, string | undefined>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const saved = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(vars)) {
+    saved.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [key, prev] of saved) {
+      if (prev === undefined) delete process.env[key];
+      else process.env[key] = prev;
+    }
+  }
+}
+
+/**
+ * The error `p` rejects with, or a test failure if it is still pending after
+ * `ms` or resolves. The watchdog is what makes "hangs forever" a red test
+ * instead of a hung test run.
+ */
+async function rejectionWithin(p: Promise<unknown>, ms: number): Promise<Error> {
+  let timer: NodeJS.Timeout | undefined;
+  const outcome: unknown = await Promise.race([
+    p.then(
+      () => "resolved" as const,
+      (err: unknown) => err,
+    ),
+    new Promise<"pending">((ok) => {
+      timer = setTimeout(() => ok("pending"), ms);
+    }),
+  ]);
+  clearTimeout(timer);
+  assert(outcome !== "pending", `still pending after ${ms} ms`);
+  assert(outcome !== "resolved", "expected a rejection, but the call resolved");
+  assert(outcome instanceof Error, `expected an Error, got ${String(outcome)}`);
+  return outcome;
+}
+
+/** `p`'s value, or a test failure if it is still pending after `ms`. */
+async function resolvesWithin<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const watchdog = new Promise<never>((_, fail) => {
+    timer = setTimeout(() => fail(new Error(`${what}: still pending after ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([p, watchdog]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test("model", "a model endpoint that never answers is abandoned at CHAMBER_MODEL_TIMEOUT_MS", async () => {
+  const model = await scriptedModel(["silent"]);
+  const db = freshDb();
+  try {
+    const err = await withEnvAsync(
+      {
+        CHAMBER_MODEL: "openai",
+        CHAMBER_API_BASE: model.base,
+        CHAMBER_API_KEY: undefined,
+        CHAMBER_MODEL_TIMEOUT_MS: "200",
+      },
+      () =>
+        rejectionWithin(
+          complete(db, { messages: [{ role: "user", content: "hi" }] }),
+          2000,
+        ),
+    );
+    assert(
+      err.message ===
+        `model endpoint ${model.base} did not answer within 0.2 s (CHAMBER_MODEL_TIMEOUT_MS)`,
+      `wrong message: ${err.message}`,
+    );
+  } finally {
+    model.close();
+  }
+});
+
+test("model", "a body that stalls after the headers is bounded by the same timeout", async () => {
+  const model = await scriptedModel(["partial"]);
+  const db = freshDb();
+  try {
+    const err = await withEnvAsync(
+      {
+        CHAMBER_MODEL: "openai",
+        CHAMBER_API_BASE: model.base,
+        CHAMBER_API_KEY: undefined,
+        CHAMBER_MODEL_TIMEOUT_MS: "300",
+      },
+      () =>
+        rejectionWithin(
+          complete(db, { messages: [{ role: "user", content: "hi" }] }),
+          2000,
+        ),
+    );
+    assert(
+      err.message ===
+        `model endpoint ${model.base} did not answer within 0.3 s (CHAMBER_MODEL_TIMEOUT_MS)`,
+      `wrong message: ${err.message}`,
+    );
+  } finally {
+    model.close();
+  }
+});
+
+test("model", "an unusable CHAMBER_MODEL_TIMEOUT_MS is refused by name, never replaced by the default", async () => {
+  const db = freshDb();
+  for (const bad of ["", "abc", "0", "000", "-5", "1.5", " 200", "200 ", "2147483648"]) {
+    const model = await scriptedModel(["answer"]);
+    try {
+      const err = await withEnvAsync(
+        {
+          CHAMBER_MODEL: "openai",
+          CHAMBER_API_BASE: model.base,
+          CHAMBER_API_KEY: undefined,
+          CHAMBER_MODEL_TIMEOUT_MS: bad,
+        },
+        () =>
+          rejectionWithin(
+            complete(db, { messages: [{ role: "user", content: "hi" }] }),
+            1000,
+          ),
+      );
+      assert(
+        err.message.includes("CHAMBER_MODEL_TIMEOUT_MS") &&
+          err.message.includes(JSON.stringify(bad)),
+        `${JSON.stringify(bad)}: the refusal must name the variable and the value: ${err.message}`,
+      );
+      assert(
+        model.requests() === 0,
+        `${JSON.stringify(bad)}: refused, but a request still reached the model`,
+      );
+    } finally {
+      model.close();
+    }
+  }
+  assert(modelTimeoutMs({}) === 180_000, "unset means the 180000 ms default");
+  assert(
+    modelTimeoutMs({ CHAMBER_MODEL_TIMEOUT_MS: "2500" }) === 2500,
+    "a whole number of milliseconds is taken as written",
+  );
+});
+
+test("model", "a timed-out MCP call does not wedge the calls queued behind it", async () => {
+  const { env, dir } = stubAskFixture();
+  const model = await scriptedModel(["silent"], "SECOND The audit store is SQLite. [1]");
+  writeFileSync(
+    env.CHAMBER_CONFIG!,
+    `${JSON.stringify({ database: env.CHAMBER_DB, ingest: [], model: { base: model.base, name: "fake", mode: "openai" } })}\n`,
+  );
+  const s = mcpSession({ ...env, CHAMBER_MODEL_TIMEOUT_MS: "500" });
+  try {
+    // Both are sent before either is answered, so the second really is queued
+    // behind the first in the server's serial chain.
+    const first = s.ask("what is the audit store");
+    const second = s.ask("what is the audit store");
+    const [a, b] = await resolvesWithin(
+      Promise.all([first, second]),
+      15_000,
+      "both queued calls",
+    );
+    assert(
+      a.includes("did not answer within 0.5 s (CHAMBER_MODEL_TIMEOUT_MS)"),
+      `the first call must fail with the timeout:\n${a}`,
+    );
+    assert(b.includes("SECOND"), `the queued call must complete:\n${b}`);
+  } finally {
+    s.stop();
+    model.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ─── OAUTH ENDPOINTS: requireHttps parses the URL ───────────────────────────
+
+test("oauth", "requireHttps judges the parsed host, not a prefix of the string", () => {
+  // The old check was `startsWith("http://127.0.0.1")`, which accepts
+  // `http://127.0.0.1.attacker.invalid/x` and `http://127.0.0.1@attacker.invalid/x`
+  // (the host of that last one is attacker.invalid). It guards where a refresh
+  // token and a client secret are sent.
+  const saved = process.env.CHAMBER_OAUTH_ALLOW_HTTP;
+  delete process.env.CHAMBER_OAUTH_ALLOW_HTTP;
+  try {
+    const refused = [
+      "http://127.0.0.1.attacker.invalid/x",
+      "http://localhost.attacker.invalid/x",
+      "http://127.0.0.1@attacker.invalid/x",
+      "http://example.com/x",
+      "ftp://127.0.0.1/x",
+      "not a url",
+      "",
+    ];
+    for (const url of refused) {
+      let message = "";
+      try {
+        requireHttps(url, "resource");
+      } catch (err) {
+        message = err instanceof Error ? err.message : String(err);
+      }
+      assert(
+        message === "resource must be HTTPS (or set CHAMBER_OAUTH_ALLOW_HTTP=1 for lab)",
+        `${JSON.stringify(url)} must be refused with the existing message, got ${JSON.stringify(message)}`,
+      );
+    }
+    const accepted = [
+      "http://127.0.0.1:9/x",
+      "http://localhost/x",
+      "http://[::1]/x",
+      "https://example.com/x",
+    ];
+    for (const url of accepted) requireHttps(url, "resource");
+    process.env.CHAMBER_OAUTH_ALLOW_HTTP = "1";
+    requireHttps("http://example.com/x", "resource"); // the lab switch keeps its meaning
+  } finally {
+    if (saved === undefined) delete process.env.CHAMBER_OAUTH_ALLOW_HTTP;
+    else process.env.CHAMBER_OAUTH_ALLOW_HTTP = saved;
+  }
+});
+
+// ─── DATABASE FILE PERMISSIONS (src/db.ts) ──────────────────────────────────
+
+/** Run `fn` and return what it wrote to stderr, without letting it through. */
+function captureStderr<T>(fn: () => T): { value: T; stderr: string } {
+  const original = process.stderr.write.bind(process.stderr);
+  let captured = "";
+  process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+    captured += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    return { value: fn(), stderr: captured };
+  } finally {
+    process.stderr.write = original;
+  }
+}
+
+/** The permission bits of `path`, e.g. 0o600. */
+function modeOf(path: string): number {
+  return lstatSync(path).mode & 0o777;
+}
+
+test("db", "an existing world-readable database is tightened to 0600 with one notice, once", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-dbmode-"));
+  try {
+    const path = join(dir, "c.sqlite");
+    openChamberDb(path).close();
+    // A closed WAL database has no sidecar files, so make the stale ones a
+    // crashed run would have left behind.
+    for (const file of [path, `${path}-wal`, `${path}-shm`]) {
+      if (!existsSync(file)) writeFileSync(file, "");
+      chmodSync(file, 0o644);
+    }
+    const first = captureStderr(() => openChamberDb(path));
+    try {
+      const lines = first.stderr.split("\n").filter((l) => l !== "");
+      assert(lines.length === 1, `exactly one notice expected, got ${JSON.stringify(lines)}`);
+      assert(
+        lines[0] ===
+          `chamber: tightened ${path} from 0644 to 0600 (it holds note text and tokens)`,
+        `wrong notice: ${lines[0]}`,
+      );
+      assert(modeOf(path) === 0o600, `database is ${modeOf(path).toString(8)}, want 600`);
+      for (const side of [`${path}-wal`, `${path}-shm`]) {
+        assert(modeOf(side) === 0o600, `${side} is ${modeOf(side).toString(8)}, want 600`);
+      }
+    } finally {
+      first.value.close();
+    }
+    const second = captureStderr(() => openChamberDb(path));
+    second.value.close();
+    assert(second.stderr === "", `a second open must print nothing, got ${JSON.stringify(second.stderr)}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("db", "a database Chamber creates is 0600 from the start, in directories made 0700", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-dbnew-"));
+  // umask 0 is what makes this a test: without an explicit mode SQLite would
+  // create the file 0644 and mkdir would create 0777.
+  const previousUmask = process.umask(0);
+  try {
+    const path = join(dir, "a", "b", "c.sqlite");
+    const opened = captureStderr(() => openChamberDb(path));
+    try {
+      assert(opened.stderr === "", `a new database needs no notice, got ${JSON.stringify(opened.stderr)}`);
+      assert(modeOf(path) === 0o600, `database is ${modeOf(path).toString(8)}, want 600`);
+      for (const side of [`${path}-wal`, `${path}-shm`]) {
+        if (existsSync(side)) {
+          assert(modeOf(side) === 0o600, `${side} is ${modeOf(side).toString(8)}, want 600`);
+        }
+      }
+      for (const made of [join(dir, "a"), join(dir, "a", "b")]) {
+        assert(modeOf(made) === 0o700, `${made} is ${modeOf(made).toString(8)}, want 700`);
+      }
+    } finally {
+      opened.value.close();
+    }
+  } finally {
+    process.umask(previousUmask);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("db", "a loose database owned by someone else is left alone, with a notice", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-dbforeign-"));
+  try {
+    const path = join(dir, "c.sqlite");
+    openChamberDb(path).close();
+    chmodSync(path, 0o644);
+    // Another user is simulated by passing a uid that is not ours.
+    const { stderr } = captureStderr(() => secureDatabaseFile(path, process.getuid!() + 1));
+    assert(modeOf(path) === 0o644, `a foreign file must not be chmod-ed, now ${modeOf(path).toString(8)}`);
+    assert(/owned by another user/.test(stderr), `expected a notice, got ${JSON.stringify(stderr)}`);
+    assert(stderr.split("\n").filter((l) => l !== "").length === 1, "exactly one line");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("db", "an in-memory database touches no file and prints nothing", () => {
+  const { value, stderr } = captureStderr(() => openChamberDb(":memory:"));
+  value.close();
+  assert(stderr === "", `got ${JSON.stringify(stderr)}`);
+});
+
+// ─── LIVE SERVER FIXTURE (src/server.ts as a real process) ───────────────────
+
+/** A TCP port that was free a moment ago. */
+async function freePort(): Promise<number> {
+  const { createServer: createNetServer } = await import("node:net");
+  return new Promise<number>((ok, fail) => {
+    const probe = createNetServer();
+    probe.once("error", fail);
+    probe.listen(0, "127.0.0.1", () => {
+      const { port } = probe.address() as AddressInfo;
+      probe.close(() => ok(port));
+    });
+  });
+}
+
+interface LiveReply {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  text: string;
+  /** The body parsed as JSON, or null when it is not JSON. */
+  json: unknown;
+  /** Milliseconds from sending the request to the end of the response. */
+  ms: number;
+}
+
+interface LiveRequest {
+  method?: string;
+  path: string;
+  headers?: Record<string, string>;
+  body?: string | Buffer;
+}
+
+interface LiveServer {
+  port: number;
+  dbPath: string;
+  stdout: () => string;
+  stderr: () => string;
+  request: (req: LiveRequest) => Promise<LiveReply>;
+  stop: () => Promise<void>;
+}
+
+/**
+ * Start `src/server.ts` as its own process on a free port and wait for its
+ * "Chamber HTTP" line.
+ *
+ * It is a process, not an import, because the server opens its database and
+ * listens at module scope, and because these tests exist to catch what a stubbed
+ * handler cannot: the event loop, the socket and the response a client really
+ * sees. The database is a file in a temp directory (a worker thread cannot share
+ * `:memory:`). `setup` runs before the process starts and may seed that file.
+ * Config-deciding variables, any ambient token and the embedder selectors are
+ * removed first, so the developer's shell cannot change what a test proves.
+ */
+async function startLiveServer(
+  overrides: Record<string, string> = {},
+  setup?: (dbPath: string) => void,
+): Promise<LiveServer> {
+  const { request: httpRequest } = await import("node:http");
+  const dir = mkdtempSync(join(tmpdir(), "chamber-live-"));
+  const dbPath = join(dir, "live.sqlite");
+  setup?.(dbPath);
+  const port = await freePort();
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const key of CONFIG_ENV_KEYS) delete env[key];
+  delete env.CHAMBER_API_TOKEN;
+  delete env.CHAMBER_CORS_ORIGIN;
+  delete env.CHAMBER_EMBEDDER;
+  delete env.CHAMBER_PYTHON;
+  const child = spawn(process.execPath, ["--experimental-strip-types", SERVER_PATH], {
+    env: {
+      ...env,
+      PORT: String(port),
+      CHAMBER_BIND: "127.0.0.1",
+      CHAMBER_DB: dbPath,
+      CHAMBER_CONFIG: join(dir, "config.json"),
+      ...overrides,
+    },
+  });
+  let out = "";
+  let err = "";
+  child.stdout.on("data", (d: Buffer) => {
+    out += d.toString();
+  });
+  child.stderr.on("data", (d: Buffer) => {
+    err += d.toString();
+  });
+  const exited = new Promise<number | null>((ok) => child.once("exit", (code) => ok(code)));
+  await new Promise<void>((ok, fail) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      fail(new Error(`server did not start within 15 s:\n${out}${err}`));
+    }, 15_000);
+    const poll = setInterval(() => {
+      if (out.includes("Chamber HTTP")) {
+        clearInterval(poll);
+        clearTimeout(timer);
+        ok();
+      }
+    }, 25);
+    void exited.then((code) => {
+      clearInterval(poll);
+      clearTimeout(timer);
+      fail(new Error(`server exited ${code} before listening:\n${out}${err}`));
+    });
+  });
+  const request = (req: LiveRequest): Promise<LiveReply> =>
+    new Promise<LiveReply>((ok, fail) => {
+      const started = Date.now();
+      const payload =
+        req.body === undefined
+          ? undefined
+          : typeof req.body === "string"
+            ? Buffer.from(req.body, "utf8")
+            : req.body;
+      const headers: Record<string, string> = { ...(req.headers ?? {}) };
+      const chunked = Object.keys(headers).some((k) => k.toLowerCase() === "transfer-encoding");
+      if (payload !== undefined && !chunked) headers["Content-Length"] = String(payload.length);
+      const clientReq = httpRequest(
+        { host: "127.0.0.1", port, method: req.method ?? "GET", path: req.path, agent: false, headers },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () => {
+            const text = Buffer.concat(chunks).toString("utf8");
+            let parsed: unknown = null;
+            try {
+              parsed = JSON.parse(text);
+            } catch {
+              // Not JSON; `text` still carries it.
+            }
+            ok({
+              status: res.statusCode ?? 0,
+              headers: res.headers,
+              text,
+              json: parsed,
+              ms: Date.now() - started,
+            });
+          });
+        },
+      );
+      clientReq.on("error", fail);
+      clientReq.end(payload);
+    });
+  return {
+    port,
+    dbPath,
+    stdout: () => out,
+    stderr: () => err,
+    request,
+    stop: async () => {
+      child.kill("SIGTERM");
+      await exited;
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+// ─── SERVER: Host check, body limits, 500 shape, /approve actor ─────────────
+
+test("server", "with no token, a Host that is not loopback is refused on every path", async () => {
+  const s = await startLiveServer();
+  try {
+    for (const [method, path] of [["GET", "/status"], ["GET", "/health"], ["OPTIONS", "/approve"], ["POST", "/turn"]] as const) {
+      const r = await s.request({ method, path, headers: { Host: "attacker.example" }, body: method === "POST" ? "{}" : undefined });
+      assert(r.status === 403, `${method} ${path} with a foreign Host gave ${r.status}`);
+      assert(
+        JSON.stringify(r.json) === '{"error":"host_not_allowed"}',
+        `${method} ${path}: wrong body ${r.text}`,
+      );
+    }
+    // A name that merely starts like a loopback one is still foreign.
+    for (const host of ["127.0.0.1.attacker.example", "localhost.attacker.example:80", "127.0.0.1@attacker.example"]) {
+      const r = await s.request({ path: "/status", headers: { Host: host } });
+      assert(r.status === 403, `Host ${host} gave ${r.status}`);
+    }
+    for (const host of [`127.0.0.1:${s.port}`, `localhost:${s.port}`, `[::1]:${s.port}`, "LOCALHOST"]) {
+      const r = await s.request({ path: "/status", headers: { Host: host } });
+      assert(r.status === 200, `Host ${host} gave ${r.status}: ${r.text}`);
+    }
+  } finally {
+    await s.stop();
+  }
+});
+
+test("server", "with a token, the Host header is not policed and the token still is", async () => {
+  const s = await startLiveServer({ CHAMBER_API_TOKEN: "test-token-value" });
+  try {
+    const ok = await s.request({
+      path: "/status",
+      headers: { Host: "chamber.example.com", Authorization: "Bearer test-token-value" },
+    });
+    assert(ok.status === 200, `a proxied Host with a valid token gave ${ok.status}: ${ok.text}`);
+    const noToken = await s.request({ path: "/status", headers: { Host: "chamber.example.com" } });
+    assert(noToken.status === 401, `no token gave ${noToken.status}`);
+  } finally {
+    await s.stop();
+  }
+});
+
+test("server", "a request body over 1 MiB is refused with 413 and the server keeps serving", async () => {
+  const s = await startLiveServer();
+  try {
+    const two = Buffer.alloc(2 * 1024 * 1024, 97);
+    const declared = await s.request({ method: "POST", path: "/turn", body: two });
+    assert(declared.status === 413, `a 2 MiB Content-Length body gave ${declared.status}`);
+    assert(
+      JSON.stringify(declared.json) === '{"error":"payload_too_large","limit":1048576}',
+      `wrong 413 body: ${declared.text}`,
+    );
+    assert(
+      String(declared.headers.connection).toLowerCase() === "close",
+      `the 413 must say Connection: close, got ${String(declared.headers.connection)}`,
+    );
+    const chunked = await s.request({
+      method: "POST",
+      path: "/turn",
+      headers: { "Transfer-Encoding": "chunked" },
+      body: two,
+    });
+    assert(chunked.status === 413, `a 2 MiB chunked body gave ${chunked.status}`);
+    const after = await s.request({ path: "/health" });
+    assert(after.status === 200, `the server must answer the next request, got ${after.status}`);
+
+    // The boundary: exactly 1 MiB passes the size check, one byte more does not.
+    const shell = '{"writeId":"","pad":""}';
+    const atCap = Buffer.from(`{"writeId":"","pad":"${"a".repeat(1_048_576 - shell.length)}"}`);
+    assert(atCap.length === 1_048_576, `setup: ${atCap.length}`);
+    const exact = await s.request({ method: "POST", path: "/approve", body: atCap });
+    assert(exact.status === 400 && /writeId required/.test(exact.text), `exactly 1 MiB must be read: ${exact.status} ${exact.text.slice(0, 100)}`);
+    const over = await s.request({ method: "POST", path: "/approve", body: Buffer.concat([atCap, Buffer.from(" ")]) });
+    assert(over.status === 413, `1 MiB + 1 byte gave ${over.status}`);
+  } finally {
+    await s.stop();
+  }
+});
+
+test("server", "a body that is not a JSON object is a 400 invalid_json, an empty body is {}", async () => {
+  const s = await startLiveServer();
+  try {
+    for (const body of ["{", "[]", '"text"', "5", "null", "not json"]) {
+      const r = await s.request({ method: "POST", path: "/approve", body });
+      assert(r.status === 400, `${JSON.stringify(body)} gave ${r.status}`);
+      assert(
+        JSON.stringify(r.json) === '{"error":"invalid_json"}',
+        `${JSON.stringify(body)}: wrong body ${r.text}`,
+      );
+    }
+    const empty = await s.request({ method: "POST", path: "/approve", body: "" });
+    assert(
+      empty.status === 400 && JSON.stringify(empty.json) === '{"error":"writeId required"}',
+      `an empty body is {}, which then fails on its own terms: ${empty.status} ${empty.text}`,
+    );
+  } finally {
+    await s.stop();
+  }
+});
+
+test("server", "a handler error answers 500 internal_error with an id, and the detail goes to stderr", async () => {
+  // CHAMBER_MODEL=openai makes POST /turn throw "turn unavailable" before it
+  // writes anything: a real handler error through the real path.
+  const s = await startLiveServer({ CHAMBER_MODEL: "openai" });
+  try {
+    const r = await s.request({ method: "POST", path: "/turn", body: '{"message":"hello"}' });
+    assert(r.status === 500, `expected 500, got ${r.status}: ${r.text}`);
+    const body = r.json as { error?: string; id?: string } | null;
+    assert(body !== null && Object.keys(body).sort().join(",") === "error,id", `wrong shape: ${r.text}`);
+    assert(body.error === "internal_error", `wrong error: ${r.text}`);
+    assert(/^[0-9a-f]{8}$/.test(body.id ?? ""), `id must be 8 hex characters: ${r.text}`);
+    assert(!/turn unavailable/.test(r.text), `no error text may reach the client: ${r.text}`);
+    // stderr is a separate pipe; give it a moment to arrive.
+    const deadline = Date.now() + 3000;
+    while (!s.stderr().includes(`chamber server error ${body.id}:`) && Date.now() < deadline) {
+      await new Promise((ok) => setTimeout(ok, 25));
+    }
+    assert(
+      s.stderr().includes(`chamber server error ${body.id}: `) && /turn unavailable/.test(s.stderr()),
+      `stderr must carry the same id and the detail:\n${s.stderr()}`,
+    );
+  } finally {
+    await s.stop();
+  }
+});
+
+test("server", "/approve and /reject record decided_by 'http' whatever actor the caller names", async () => {
+  const ids: string[] = [];
+  const s = await startLiveServer({}, (dbPath) => {
+    const seed = openChamberDb(dbPath);
+    for (const subject of ["approve-me", "reject-me"]) {
+      const q = proposeWrite(seed, {
+        target: "skill",
+        action: "create",
+        subject,
+        payload: { body: "x" },
+        origin: "background_review",
+        reason: "test",
+      });
+      assert(q.status === "queued", `setup: ${JSON.stringify(q)}`);
+      ids.push(q.writeId);
+    }
+    seed.close();
+  });
+  try {
+    const approved = await s.request({
+      method: "POST",
+      path: "/approve",
+      body: JSON.stringify({ writeId: ids[0], actor: "admin" }),
+    });
+    assert(approved.status === 200, `approve gave ${approved.status}: ${approved.text}`);
+    const rejected = await s.request({
+      method: "POST",
+      path: "/reject",
+      body: JSON.stringify({ writeId: ids[1], actor: "admin" }),
+    });
+    assert(rejected.status === 200, `reject gave ${rejected.status}: ${rejected.text}`);
+    const check = openChamberDb(s.dbPath);
+    try {
+      const rows = check
+        .prepare(`SELECT id, decided_by FROM pending_write WHERE id IN (?, ?) ORDER BY id`)
+        .all(ids[0]!, ids[1]!) as { id: string; decided_by: string }[];
+      assert(rows.length === 2, `setup: expected both rows, got ${rows.length}`);
+      for (const row of rows) {
+        assert(row.decided_by === "http", `${row.id} was decided by ${row.decided_by}, want http`);
+      }
+    } finally {
+      check.close();
+    }
+  } finally {
+    await s.stop();
+  }
+});
+
+// ─── NO SECRET ON A COMMAND LINE (src/http_sync.ts) ─────────────────────────
+
+/**
+ * Write a `curl` into `dir` that records how it was invoked and answers `{}`
+ * with status 200. It writes one `argv.<pid>` file (one argument per line) and
+ * one `stdin.<pid>` file per call into `$CHAMBER_SHIM_DIR`, which `shimCalls`
+ * reads back. `withCurlShim` also puts `dir` first on this process's PATH.
+ */
+function writeCurlShim(dir: string): void {
+  writeFileSync(
+    join(dir, "curl"),
+    `#!/bin/sh\n` +
+      `printf '%s\\n' "$@" > "$CHAMBER_SHIM_DIR/argv.$$"\n` +
+      `cat > "$CHAMBER_SHIM_DIR/stdin.$$"\n` +
+      `printf '{}\\n200'\n`,
+    { mode: 0o755 },
+  );
+}
+
+async function withCurlShim<T>(fn: (dir: string) => Promise<T>): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-curlshim-"));
+  writeCurlShim(dir);
+  const savedPath = process.env.PATH;
+  try {
+    process.env.PATH = `${dir}:${savedPath ?? ""}`;
+    return await withEnvAsync({ CHAMBER_SHIM_DIR: dir }, () => fn(dir));
+  } finally {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function shimCalls(dir: string): { argv: string[]; stdin: string }[] {
+  return readdirSync(dir)
+    .filter((f) => f.startsWith("argv."))
+    .sort()
+    .map((f) => ({
+      argv: readFileSync(join(dir, f), "utf8").split("\n").filter((l) => l !== ""),
+      stdin: readFileSync(join(dir, f.replace("argv.", "stdin.")), "utf8"),
+    }));
+}
+
+test("http_sync", "every site that carries a secret keeps it off the curl command line", async () => {
+  const secret = {
+    slack: "SHIMSECRET-slack",
+    discord: "SHIMSECRET-discord",
+    telegram: "SHIMSECRET-telegram",
+    mcp: "SHIMSECRET-mcp",
+    code: "SHIMSECRET-code",
+    verifier: "SHIMSECRET-verifier",
+    client: "SHIMSECRET-client",
+  };
+  await withCurlShim(async (dir) => {
+    const event = { writeId: "pw_shim", target: "skill", action: "create", subject: "s", origin: "cron" };
+    await withEnvAsync(
+      {
+        SLACK_BOT_TOKEN: secret.slack,
+        CHAMBER_SLACK_OPS_CHANNEL: "C0OPS",
+        DISCORD_BOT_TOKEN: secret.discord,
+        CHAMBER_DISCORD_OPS_CHANNEL: "1234",
+        CHAMBER_MCP_ACCESS_TOKEN: secret.mcp,
+      },
+      async () => {
+        postPendingWriteToOps(event);
+        postPendingWriteToDiscordOps(event);
+        await new TelegramGateway(secret.telegram).send({ channel: "telegram", chatId: "42", text: 'say "hi"' });
+        await new DiscordGateway(secret.discord).send({ channel: "discord", chatId: "1234", text: "hi" });
+        await new SlackGateway(secret.slack).send({ channel: "slack", chatId: "C1", text: "hi" });
+        try {
+          mcpDiscover("http://127.0.0.1:9/mcp"); // the shim's {} is not a discover reply; only the call matters
+        } catch {
+          // expected
+        }
+        const db = freshDb();
+        try {
+          exchangeAuthorizationCode(db, {
+            tokenEndpoint: "http://127.0.0.1:9/token",
+            clientId: "client-id",
+            clientSecret: secret.client,
+            code: secret.code,
+            redirectUri: "http://127.0.0.1:8765/callback",
+            codeVerifier: secret.verifier,
+            resource: "http://127.0.0.1:9/mcp",
+            issuer: "http://127.0.0.1:9",
+          });
+        } catch {
+          // expected: the shim's {} carries no access_token
+        }
+        try {
+          fetchProtectedResourceMetadata(db, "http://127.0.0.1:9/mcp");
+        } catch {
+          // expected: the shim's {} names no authorization server
+        }
+      },
+    );
+    const calls = shimCalls(dir);
+    assert(calls.length >= 9, `expected a call from every site, saw ${calls.length}`);
+    for (const call of calls) {
+      assert(
+        call.argv.length === CURL_FIXED_ARGV.length && call.argv.every((a, i) => a === CURL_FIXED_ARGV[i]),
+        `argv must be exactly the fixed flags, got ${JSON.stringify(call.argv)}`,
+      );
+    }
+    const argvText = calls.map((c) => c.argv.join("\n")).join("\n");
+    const stdinText = calls.map((c) => c.stdin).join("\n");
+    for (const [site, value] of Object.entries(secret)) {
+      assert(!argvText.includes(value), `${site}: the secret is on the command line`);
+      assert(stdinText.includes(value), `${site}: no call carried this secret on stdin, so the site never ran`);
+    }
+  });
+});
+
+test("http_sync", "a line break, a NUL, a bad scheme or a bad header name is refused before curl runs", async () => {
+  await withCurlShim(async (dir) => {
+    const base = { url: "http://127.0.0.1:9/x", timeoutSec: 5 };
+    const cases: [string, Parameters<typeof httpSync>[0]][] = [
+      ["CRLF in a header value", { ...base, headers: { "X-A": "b\r\nX-Injected: yes" } }],
+      ["LF in a header value", { ...base, headers: { "X-A": "b\nc" } }],
+      ["CR in a header name", { ...base, headers: { "X-A\r": "b" } }],
+      ["LF in the URL", { ...base, url: "http://127.0.0.1:9/x\nHost: other" }],
+      ["NUL in the body", { ...base, method: "POST", body: "a\0b" }],
+      ["NUL in a header value", { ...base, headers: { "X-A": "a\0b" } }],
+      ["a header name that is not a token", { ...base, headers: { "Bad Name": "b" } }],
+      ["a header name with a colon", { ...base, headers: { "X:A": "b" } }],
+      ["a file: URL", { ...base, url: "file:///etc/hostname" }],
+      ["no timeout", { ...base, timeoutSec: 0 }],
+      ["a body on a GET", { ...base, method: "GET", body: "x" }],
+    ];
+    for (const [label, req] of cases) {
+      let message = "";
+      try {
+        httpSync(req);
+      } catch (err) {
+        message = err instanceof Error ? err.message : String(err);
+      }
+      assert(message.startsWith("http_sync:"), `${label}: expected a refusal, got ${JSON.stringify(message)}`);
+    }
+    // The refusal never repeats the value it refused.
+    let leaked = "";
+    try {
+      httpSync({ ...base, headers: { Authorization: "Bearer SHIMSECRET-leak\r\nX: y" } });
+    } catch (err) {
+      leaked = err instanceof Error ? err.message : String(err);
+    }
+    assert(leaked !== "" && !leaked.includes("SHIMSECRET-leak"), `the error must not echo the value: ${leaked}`);
+    assert(shimCalls(dir).length === 0, "a refused request must not start curl");
+  });
+});
+
+test("http_sync", "values are double-quoted with backslash, quote, LF, CR and TAB escaped", () => {
+  const { argv, config } = buildCurlInvocation({
+    url: "https://example.com/a?b=c",
+    method: "POST",
+    headers: { "X-Test": 'a"b\\c\td' },
+    body: 'x"y\\z\r\nq',
+    timeoutSec: 12,
+    followRedirects: true,
+  });
+  assert(JSON.stringify(argv) === '["-q","-s","-K","-"]', `argv: ${JSON.stringify(argv)}`);
+  const expected = [
+    'url = "https://example.com/a?b=c"',
+    "globoff",
+    'max-time = "12"',
+    'write-out = "\\n%{http_code}"',
+    "location",
+    'max-redirs = "5"',
+    'proto-redir = "=https"',
+    'request = "POST"',
+    'header = "X-Test: a\\"b\\\\c\\td"',
+    'data-raw = "x\\"y\\\\z\\r\\nq"',
+    "",
+  ].join("\n");
+  assert(config === expected, `config was:\n${config}\nwant:\n${expected}`);
+});
+
+/** A receiver in its own process, so the test can block on curl without blocking the receiver. */
+const HTTP_RECEIVER = `
+const http = require("node:http");
+const fs = require("node:fs");
+const out = process.argv[1];
+const server = http.createServer((req, res) => {
+  const chunks = [];
+  req.on("data", (d) => chunks.push(d));
+  req.on("end", () => {
+    if (req.url.startsWith("/hang")) {
+      // Never answers. It hangs up after 8 s so that a curl with no timeout
+      // fails the test below instead of hanging the suite.
+      setTimeout(() => req.socket.destroy(), 8000);
+      return;
+    }
+    fs.appendFileSync(out, JSON.stringify({
+      method: req.method,
+      url: req.url,
+      headers: req.headers,
+      body: Buffer.concat(chunks).toString("base64"),
+    }) + "\\n");
+    res.statusCode = 201;
+    res.setHeader("Content-Type", "application/json");
+    res.end('{"ok":true}');
+  });
+});
+server.listen(0, "127.0.0.1", () => console.log("PORT " + server.address().port));
+`;
+
+test("http_sync", "a header and a body with quotes, backslashes, newlines and non-ASCII arrive byte for byte", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-httpsync-"));
+  const outFile = join(dir, "received.jsonl");
+  const receiver = spawn(process.execPath, ["-e", HTTP_RECEIVER, outFile]);
+  try {
+    const port = await new Promise<number>((ok, fail) => {
+      let seen = "";
+      const timer = setTimeout(() => fail(new Error("receiver did not start")), 10_000);
+      receiver.stdout.on("data", (d: Buffer) => {
+        seen += d.toString();
+        const m = /PORT (\d+)/.exec(seen);
+        if (m) {
+          clearTimeout(timer);
+          ok(Number(m[1]));
+        }
+      });
+    });
+    const sent =
+      'He said "hi" \\ back\nline2\r\nline3\ttab é 漢字 😀 @/etc/hostname %{http_code} $HOME `x` ';
+    const authorization = 'Bearer tok"en\\x';
+    const r = httpSync({
+      url: `http://127.0.0.1:${port}/echo?x=[1]&y={a}`,
+      method: "POST",
+      headers: { Authorization: authorization, "Content-Type": "application/json" },
+      body: sent,
+      timeoutSec: 10,
+    });
+    assert(r.status === 201 && r.body === '{"ok":true}', `reply: ${r.status} ${JSON.stringify(r.body)}`);
+    const big = "x\n\"\\é".repeat(200_000); // about 1.4 MB
+    const r2 = httpSync({
+      url: `http://127.0.0.1:${port}/big`,
+      method: "POST",
+      body: big,
+      timeoutSec: 20,
+    });
+    assert(r2.status === 201, `a large body gave ${r2.status}`);
+    const lines = readFileSync(outFile, "utf8").trim().split("\n");
+    assert(lines.length === 2, `expected two requests, got ${lines.length}`);
+    const first = JSON.parse(lines[0]!) as { method: string; url: string; headers: Record<string, string>; body: string };
+    assert(first.method === "POST", `method: ${first.method}`);
+    assert(first.url === "/echo?x=[1]&y={a}", `URL: ${first.url}`);
+    assert(first.headers.authorization === authorization, `Authorization: ${first.headers.authorization}`);
+    assert(Buffer.from(first.body, "base64").equals(Buffer.from(sent, "utf8")), "the body changed on the way");
+    const second = JSON.parse(lines[1]!) as { body: string };
+    assert(Buffer.from(second.body, "base64").equals(Buffer.from(big, "utf8")), "the large body changed on the way");
+
+    // The timeout lives in the config now, so prove curl still honours it.
+    const started = Date.now();
+    const hung = httpSync({ url: `http://127.0.0.1:${port}/hang`, timeoutSec: 1 });
+    assert(hung.status === 0 && hung.exitStatus === 28, `a silent server: status ${hung.status}, curl exit ${hung.exitStatus}`);
+    assert(Date.now() - started < 5000, `the timeout took ${Date.now() - started} ms`);
+  } finally {
+    receiver.kill("SIGKILL");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ─── THE URL CURL IS GIVEN IS THE URL THE CHECK PARSED ──────────────────────
+
+/** The unquoted value of the `url = "..."` line of a curl config. */
+function configUrl(config: string): string {
+  const line = config.split("\n")[0] ?? "";
+  assert(line.startsWith('url = "') && line.endsWith('"'), `not a url line: ${line}`);
+  return JSON.parse(line.slice("url = ".length)) as string;
+}
+
+test("http_sync", "curl is given the parsed href, so a backslash cannot move the host", () => {
+  // WHATWG URL reads `\` as `/` for http(s), so these name 127.0.0.1 and
+  // localhost. curl 8.7.1 reads the same bytes as userinfo and connects to
+  // evil.invalid. The config must carry what the check parsed.
+  const cases: [string, string][] = [
+    ["http://127.0.0.1\\@evil.invalid/x", 'url = "http://127.0.0.1/'],
+    ["http://localhost\\@evil.invalid/x", 'url = "http://localhost/'],
+  ];
+  for (const [raw, prefix] of cases) {
+    const { config } = buildCurlInvocation({ url: raw, timeoutSec: 5 });
+    const line = config.split("\n")[0] ?? "";
+    assert(line.startsWith(prefix), `${JSON.stringify(raw)}: url line was ${line}`);
+    assert(!line.includes("\\"), `${JSON.stringify(raw)}: a backslash survived into ${line}`);
+    assert(new URL(configUrl(config)).hostname === new URL(raw).hostname, `host differs for ${raw}`);
+    assert(new URL(configUrl(config)).hostname !== "evil.invalid", `curl would be sent to evil.invalid for ${raw}`);
+  }
+  const exact = buildCurlInvocation({ url: "http://127.0.0.1\\@evil.invalid/x", timeoutSec: 5 }).config;
+  assert(exact.split("\n")[0] === 'url = "http://127.0.0.1/@evil.invalid/x"', `href: ${exact.split("\n")[0]}`);
+});
+
+test("http_sync", "an ordinary URL with a query and a percent-encoding is written unchanged", () => {
+  const url = "https://example.com/a%20b/c?q=x%26y&r=%E6%BC%A2#frag";
+  const { config } = buildCurlInvocation({ url, timeoutSec: 5 });
+  assert(configUrl(config) === url, `round trip: ${configUrl(config)}`);
+  const withPort = "http://127.0.0.1:8080/p?x=[1]&y={a}";
+  assert(new URL(withPort).href === withPort, "precondition: this form is already normalised");
+  assert(configUrl(buildCurlInvocation({ url: withPort, timeoutSec: 5 }).config) === withPort, "query brackets changed");
+});
+
+test("http_sync", "a URL that does not parse is refused before curl runs", () => {
+  for (const url of ["http://", "http://[::1", "https://exa mple.com/"]) {
+    let message = "";
+    try {
+      buildCurlInvocation({ url, timeoutSec: 5 });
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err);
+    }
+    assert(message.startsWith("http_sync:"), `${JSON.stringify(url)}: expected a refusal, got ${JSON.stringify(message)}`);
+  }
+});
+
+test("oauth", "requireHttps and the curl config agree on the host for the backslash forms", () => {
+  const saved = process.env.CHAMBER_OAUTH_ALLOW_HTTP;
+  delete process.env.CHAMBER_OAUTH_ALLOW_HTTP;
+  try {
+    for (const raw of ["http://127.0.0.1\\@evil.invalid/x", "http://localhost\\@evil.invalid/x"]) {
+      requireHttps(raw, "token_endpoint"); // passes: the parsed host is loopback
+      const { config } = buildCurlInvocation({ url: raw, timeoutSec: 5 });
+      const sent = new URL(configUrl(config));
+      // Both sides parse with WHATWG URL, so only a string curl cannot read two ways agrees: no backslash, already normalised.
+      assert(!configUrl(config).includes("\\"), `a backslash reaches curl: ${configUrl(config)}`);
+      assert(sent.href === configUrl(config), `curl is given ${configUrl(config)}, which parses to ${sent.href}`);
+      assert(sent.hostname === new URL(raw).hostname, `the check saw ${new URL(raw).hostname}, curl is given ${sent.hostname}`);
+      assert(sent.hostname === "127.0.0.1" || sent.hostname === "localhost", `curl is given ${sent.hostname}`);
+      requireHttps(sent.href, "token_endpoint"); // and the string curl is given passes the same check
+    }
+  } finally {
+    if (saved === undefined) delete process.env.CHAMBER_OAUTH_ALLOW_HTTP;
+    else process.env.CHAMBER_OAUTH_ALLOW_HTTP = saved;
+  }
+});
+
+test("oauth", "a token_endpoint that is not HTTPS or loopback is refused before any request is made", async () => {
+  await withCurlShim(async (dir) => {
+    await withEnvAsync({ CHAMBER_TOKEN_KEY: TEST_TOKEN_KEY, CHAMBER_OAUTH_ALLOW_HTTP: undefined }, async () => {
+      const db = freshDb();
+      const res = normalizeResourceUrl("https://mcp.example.com/mcp");
+      const seed = (tokenEndpoint: string): void => {
+        db.prepare(`DELETE FROM mcp_oauth_token`).run();
+        db.prepare(
+          `INSERT INTO mcp_oauth_token (
+             resource_url, issuer, client_id, access_token, refresh_token, expires_at
+           ) VALUES (?, ?, ?, ?, ?, ?)`,
+        ).run(res, "https://auth.example", "chamber-cli", "old", "RT-SECRET", new Date(Date.now() - 1).toISOString());
+        db.prepare(`DELETE FROM mcp_oauth_meta_cache`).run();
+        db.prepare(`INSERT INTO mcp_oauth_meta_cache (key, body_json, expires_at) VALUES (?, ?, ?)`).run(
+          "as:https://auth.example",
+          JSON.stringify({
+            issuer: "https://auth.example",
+            authorization_endpoint: "https://auth.example/authorize",
+            token_endpoint: tokenEndpoint,
+          }),
+          new Date(Date.now() + 60_000).toISOString(),
+        );
+      };
+
+      // Refresh, endpoint taken from the authorization server's metadata.
+      for (const bad of ["http://evil.invalid/token", "http://127.0.0.1.evil.invalid/token"]) {
+        seed(bad);
+        const r = refreshAccessTokenDetailed(db, res, { clientSecret: "CS-SECRET" });
+        assert(!r.ok, `refresh to ${bad} must fail: ${JSON.stringify(r)}`);
+        assert(shimCalls(dir).length === 0, `refresh to ${bad} started curl`);
+      }
+      // Refresh, endpoint passed in.
+      seed("https://auth.example/token");
+      const r2 = refreshAccessTokenDetailed(db, res, { tokenEndpoint: "http://evil.invalid/token", clientSecret: "CS-SECRET" });
+      assert(!r2.ok, `a passed-in endpoint must be checked too: ${JSON.stringify(r2)}`);
+      assert(shimCalls(dir).length === 0, "a passed-in http endpoint started curl");
+
+      // Authorization-code exchange.
+      let message = "";
+      try {
+        exchangeAuthorizationCode(db, {
+          tokenEndpoint: "http://evil.invalid/token",
+          clientId: "client-id",
+          clientSecret: "CS-SECRET",
+          code: "CODE-SECRET",
+          redirectUri: "http://127.0.0.1:8765/callback",
+          codeVerifier: "VERIFIER-SECRET",
+          resource: "https://mcp.example.com/mcp",
+          issuer: "https://auth.example",
+        });
+      } catch (err) {
+        message = err instanceof Error ? err.message : String(err);
+      }
+      assert(message === "token_endpoint must be HTTPS (or set CHAMBER_OAUTH_ALLOW_HTTP=1 for lab)", `exchange: ${JSON.stringify(message)}`);
+      assert(shimCalls(dir).length === 0, "the code exchange started curl");
+
+      // Loopback still works.
+      seed("http://127.0.0.1:9/token");
+      refreshAccessTokenDetailed(db, res, { clientSecret: "CS-SECRET" });
+      const calls = shimCalls(dir);
+      assert(calls.length === 1, `a loopback token endpoint must be used, saw ${calls.length} calls`);
+      assert(calls[0]!.stdin.includes('url = "http://127.0.0.1:9/token"'), `stdin: ${calls[0]!.stdin}`);
+    });
+  });
+});
+
+// ─── POST /turn OFF THE EVENT LOOP (src/turn_pool.ts, src/turn_worker.ts) ───
+
+/**
+ * Worker bodies for exercising the pool without a database. The pool hands each
+ * worker `{ dbPath }` as `workerData`; these treat that string as a marker file.
+ */
+const POOL_WORKER_CRASH_ONCE = `
+import { parentPort, workerData } from "node:worker_threads";
+import { existsSync, writeFileSync } from "node:fs";
+parentPort.on("message", (job) => {
+  if (!existsSync(workerData.dbPath)) {
+    writeFileSync(workerData.dbPath, "crashed once");
+    process.exit(3);
+  }
+  parentPort.postMessage({ id: job.id, ok: true, result: { echoed: job.message } });
+});
+`;
+
+const POOL_WORKER_THROWS = `
+import { parentPort } from "node:worker_threads";
+parentPort.on("message", () => {
+  setTimeout(() => { throw new Error("boom outside a turn"); }, 0);
+});
+`;
+
+const POOL_WORKER_FAILS = `
+import { parentPort } from "node:worker_threads";
+parentPort.on("message", (job) => {
+  parentPort.postMessage({
+    id: job.id,
+    ok: false,
+    chain: ["Error: first", "  caused by: Error: second"],
+    stack: "Error: first\\n    at fake (fake.ts:1:1)",
+  });
+});
+`;
+
+const POOL_WORKER_COUNTS = `
+import { parentPort } from "node:worker_threads";
+let seq = 0;
+parentPort.on("message", (job) => {
+  seq += 1;
+  parentPort.postMessage({ id: job.id, ok: true, result: { echoed: job.message, seq } });
+});
+`;
+
+/** A pool whose worker is `source`, run from a temp dir that is returned for cleanup. */
+function poolOf(source: string): { pool: TurnPool; dir: string } {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-pool-"));
+  const entry = join(dir, "worker.mjs");
+  writeFileSync(entry, source);
+  return { pool: new TurnPool(pathToFileURL(entry), join(dir, "marker")), dir };
+}
+
+test("turn_pool", "a worker that exits mid-turn fails that request, and the next request gets a fresh worker", async () => {
+  const { pool, dir } = poolOf(POOL_WORKER_CRASH_ONCE);
+  try {
+    const err = await rejectionWithin(pool.run("first"), 10_000);
+    assert(/exited/.test(err.message) && /3/.test(err.message), `wrong message: ${err.message}`);
+    const second = await resolvesWithin(pool.run("second"), 10_000, "the restarted worker");
+    assert(second.echoed === "second", `the restarted worker answered ${JSON.stringify(second)}`);
+  } finally {
+    await pool.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("turn_pool", "a worker that throws outside a turn fails the request in flight with the thrown error", async () => {
+  const { pool, dir } = poolOf(POOL_WORKER_THROWS);
+  try {
+    const err = await rejectionWithin(pool.run("anything"), 10_000);
+    assert(/boom outside a turn/.test(err.message), `wrong message: ${err.message}`);
+  } finally {
+    await pool.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("turn_pool", "a failure reply becomes a TurnWorkerError that keeps the chain and the stack", async () => {
+  const { pool, dir } = poolOf(POOL_WORKER_FAILS);
+  try {
+    const err = await rejectionWithin(pool.run("x"), 10_000);
+    assert(err instanceof TurnWorkerError, `expected a TurnWorkerError, got ${err.name}`);
+    assert(
+      JSON.stringify(err.chain) === JSON.stringify(["Error: first", "  caused by: Error: second"]),
+      `chain: ${JSON.stringify(err.chain)}`,
+    );
+    assert(/at fake/.test(err.stack ?? ""), `stack: ${err.stack}`);
+    assert(err.busy === false, `a failure reply without the flag must not read as busy: ${String(err.busy)}`);
+  } finally {
+    await pool.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * First message: the worker throws outside any handler ('error', then 'exit').
+ * Later messages (the replacement worker): a slow but healthy answer.
+ */
+const POOL_WORKER_CRASH_THEN_SLOW = `
+import { parentPort, workerData } from "node:worker_threads";
+import { existsSync, writeFileSync } from "node:fs";
+parentPort.on("message", (job) => {
+  if (!existsSync(workerData.dbPath)) {
+    writeFileSync(workerData.dbPath, "crashed once");
+    setTimeout(() => { throw new Error("boom outside a turn"); }, 0);
+    return;
+  }
+  setTimeout(() => parentPort.postMessage({ id: job.id, ok: true, result: { echoed: job.message } }), 1000);
+});
+`;
+
+test("turn_pool", "a request that arrives between a crashed worker's 'error' and its 'exit' is answered by the new worker", async () => {
+  const { pool, dir } = poolOf(POOL_WORKER_CRASH_THEN_SLOW);
+  try {
+    const first = await rejectionWithin(pool.run("first"), 10_000);
+    assert(/boom outside a turn/.test(first.message), `wrong message: ${first.message}`);
+    // Issued from the first rejection: the old worker's 'error' has run and its
+    // 'exit' has not, so the replacement's job is in flight when 'exit' arrives.
+    const second = await resolvesWithin(pool.run("second"), 10_000, "the replacement worker's turn");
+    assert(second.echoed === "second", `the replacement answered ${JSON.stringify(second)}`);
+  } finally {
+    await pool.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const POOL_WORKER_BUSY = `
+import { parentPort } from "node:worker_threads";
+parentPort.on("message", (job) => {
+  parentPort.postMessage({
+    id: job.id,
+    ok: false,
+    busy: true,
+    chain: ["Error: database is locked"],
+    stack: "Error: database is locked\\n    at fake (fake.ts:1:1)",
+  });
+});
+`;
+
+test("turn_pool", "a failure reply flagged busy becomes a TurnWorkerError with busy set", async () => {
+  const { pool, dir } = poolOf(POOL_WORKER_BUSY);
+  try {
+    const err = await rejectionWithin(pool.run("x"), 10_000);
+    assert(err instanceof TurnWorkerError, `expected a TurnWorkerError, got ${err.name}`);
+    assert(err.busy === true, `busy was ${String(err.busy)}`);
+  } finally {
+    await pool.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("turn_pool", "isSqliteBusy reads the error code, not the message, and follows a cause", async () => {
+  const withCode = (code: number, message: string, cause?: unknown): Error =>
+    Object.assign(new Error(message, cause === undefined ? undefined : { cause }), { errcode: code });
+  assert(isSqliteBusy(withCode(5, "unrelated")), "errcode 5 with an unrelated message must be busy");
+  assert(isSqliteBusy({ errcode: 5, message: "unrelated" }), "a plain object carrying errcode 5 must be busy");
+  assert(isSqliteBusy({ errcode: 517 }), "a plain object carrying errcode 517 must be busy");
+  assert(isSqliteBusy(withCode(517, "snapshot")), "an extended BUSY code (517) must be busy");
+  assert(isSqliteBusy(new Error("wrapped", { cause: withCode(5, "inner") })), "a cause carrying errcode 5 must be busy");
+  assert(!isSqliteBusy(withCode(6, "database is locked")), "SQLITE_LOCKED (6) is not busy, whatever the message says");
+  assert(!isSqliteBusy(new Error("database is locked")), "a message without an errcode is not busy");
+  assert(!isSqliteBusy("database is locked"), "a string is not busy");
+});
+
+test("turn_pool", "the real worker refuses to run on a fallback database, and writes no turn to it", async () => {
+  // A directory as the database path: the open fails with the same code as an
+  // unwritable one (see the cli redirect test), and it fails as root too. The
+  // main thread of a live server would have redirected and handed the worker
+  // the fallback path; here the worker is handed the requested path, which is
+  // what happens when the location goes bad between the two opens.
+  const dir = mkdtempSync(join(tmpdir(), "chamber-workerfallback-"));
+  const TMP_FALLBACK = tmpFallbackDbPath();
+  const tmpFallbackPreexisted = existsSync(TMP_FALLBACK);
+  const sessionsIn = (path: string): number => {
+    if (!existsSync(path)) return 0;
+    const probe = openChamberDb(path);
+    try {
+      return count(probe, `SELECT COUNT(*) AS c FROM session`);
+    } finally {
+      probe.close();
+    }
+  };
+  const before = sessionsIn(TMP_FALLBACK);
+  const requested = join(dir, "iam-a-directory");
+  mkdirSync(requested);
+  const pool = new TurnPool(new URL("../src/turn_worker.ts", import.meta.url), requested);
+  try {
+    const err = await rejectionWithin(pool.run("hello"), 15_000);
+    const text = `${err.message}\n${(err as TurnWorkerError).chain?.join("\n") ?? ""}`;
+    assert(/turn worker refused/.test(text), `the worker should refuse by name, got: ${text}`);
+    assert(text.includes(requested), `the refusal must name the path asked for, got: ${text}`);
+    assert(text.includes(TMP_FALLBACK), `the refusal must name the fallback it found, got: ${text}`);
+    assert(
+      sessionsIn(TMP_FALLBACK) === before,
+      `the turn wrote ${sessionsIn(TMP_FALLBACK) - before} session row(s) to ${TMP_FALLBACK}`,
+    );
+  } finally {
+    await pool.close();
+    rmSync(dir, { recursive: true, force: true });
+    if (!tmpFallbackPreexisted) rmSync(TMP_FALLBACK, { force: true });
+  }
+});
+
+test("turn_pool", "requests run one at a time, in the order they were made", async () => {
+  const { pool, dir } = poolOf(POOL_WORKER_COUNTS);
+  try {
+    const all = await resolvesWithin(
+      Promise.all([pool.run("a"), pool.run("b"), pool.run("c")]),
+      10_000,
+      "three queued runs",
+    );
+    assert(
+      all.map((r) => `${String(r.echoed)}${String(r.seq)}`).join(",") === "a1,b2,c3",
+      `got ${JSON.stringify(all)}`,
+    );
+  } finally {
+    await pool.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Stands in for the Python interpreter: answers the embedder's availability
+ * probe at once, and answers a real embedding request after 3 s, having first
+ * created `embedding` beside itself so the test knows the turn is waiting on it.
+ * Every vector is the same unit vector, so every comparison scores 1.0.
+ */
+const SLOW_PYTHON_JS = `const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const vector = Array(384).fill(1 / Math.sqrt(384));
+if (args[1] === "--json") {
+  const texts = JSON.parse(fs.readFileSync(0, "utf8"));
+  fs.writeFileSync(path.join(__dirname, "embedding"), "waiting\\n");
+  setTimeout(() => {
+    process.stdout.write(JSON.stringify(texts.map(() => vector)) + "\\n");
+  }, 3000);
+} else {
+  process.stdout.write(JSON.stringify(vector) + "\\n");
+}
+`;
+
+test("server", "POST /turn runs off the event loop: /health answers while the paraphrase check waits on the embedder", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-slowpy-"));
+  // CHAMBER_PYTHON must be one executable, so a one-line shell wrapper runs the
+  // Node script with the Node that is running this harness.
+  const stub = join(dir, "slow-python");
+  writeFileSync(join(dir, "slow-python.js"), SLOW_PYTHON_JS);
+  writeFileSync(stub, `#!/bin/sh\nexec "${process.execPath}" "${join(dir, "slow-python.js")}" "$@"\n`, {
+    mode: 0o755,
+  });
+  const s = await startLiveServer({ CHAMBER_PYTHON: stub }, (dbPath) => {
+    // An open blocking debt is what makes the next assertion reach the
+    // embedder: the paraphrase check has something to compare against.
+    const seed = openChamberDb(dbPath);
+    commitBelief(seed, {
+      type: "belief",
+      text: "Customers may return goods within 30 days of purchase.",
+      sources: [],
+      authorFamily: "test",
+      path: "deep",
+    });
+    assert(listOpenDebts(seed, 5).length === 1, "setup: exactly one blocking debt must be open");
+    seed.close();
+  });
+  try {
+    const turn = s.request({
+      method: "POST",
+      path: "/turn",
+      body: JSON.stringify({ message: "believe: Customers may return goods within 14 days of purchase." }),
+    });
+    // If an assertion below fails first, this request is abandoned when the
+    // server is stopped. Without this line that rejection is unhandled and
+    // takes the whole harness down, hiding the failure that mattered.
+    void turn.catch(() => undefined);
+    const marker = join(dir, "embedding");
+    const deadline = Date.now() + 15_000;
+    while (!existsSync(marker) && Date.now() < deadline) {
+      await new Promise((ok) => setTimeout(ok, 25));
+    }
+    assert(existsSync(marker), `setup: the turn never reached the embedder.\n${s.stderr()}`);
+
+    // The turn is now inside the 3 s embedder wait, holding the write lock.
+    const health = await s.request({ path: "/health" });
+    assert(health.status === 200, `/health gave ${health.status}`);
+    assert(health.ms < 500, `/health took ${health.ms} ms while a turn was running; the loop is blocked`);
+
+    // A route that writes needs the lock the turn holds. It must give up
+    // quickly (503 busy), not freeze the loop for SQLite's default 5 s.
+    const queue = await s.request({ path: "/queue" });
+    assert(queue.ms < 1500, `/queue took ${queue.ms} ms; the main connection waited on the turn's lock`);
+
+    const done = await turn;
+    assert(done.status === 200, `the turn gave ${done.status}: ${done.text.slice(0, 300)}`);
+    assert(done.ms >= 2500, `the turn took ${done.ms} ms, so the 3 s embedder wait never happened`);
+    const body = done.json as Record<string, unknown>;
+    for (const key of ["turnId", "sessionId", "observation", "assistant", "model", "contract", "spend", "queue", "debts"]) {
+      assert(key in body, `the turn reply lacks "${key}": ${done.text.slice(0, 300)}`);
+    }
+    const after = await s.request({ path: "/queue" });
+    assert(after.status === 200, `once the turn is over /queue must work: ${after.status} ${after.text.slice(0, 200)}`);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("server", "a route that needs the write lock a turn holds answers 503 busy with Retry-After, not 500", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-busy-"));
+  const stub = join(dir, "slow-python");
+  writeFileSync(join(dir, "slow-python.js"), SLOW_PYTHON_JS);
+  writeFileSync(stub, `#!/bin/sh\nexec "${process.execPath}" "${join(dir, "slow-python.js")}" "$@"\n`, {
+    mode: 0o755,
+  });
+  const s = await startLiveServer({ CHAMBER_PYTHON: stub }, (dbPath) => {
+    const seed = openChamberDb(dbPath);
+    commitBelief(seed, {
+      type: "belief",
+      text: "Customers may return goods within 30 days of purchase.",
+      sources: [],
+      authorFamily: "test",
+      path: "deep",
+    });
+    seed.close();
+  });
+  try {
+    const turn = s.request({
+      method: "POST",
+      path: "/turn",
+      body: JSON.stringify({ message: "believe: Customers may return goods within 14 days of purchase." }),
+    });
+    void turn.catch(() => undefined);
+    const marker = join(dir, "embedding");
+    const deadline = Date.now() + 15_000;
+    while (!existsSync(marker) && Date.now() < deadline) {
+      await new Promise((ok) => setTimeout(ok, 25));
+    }
+    assert(existsSync(marker), `setup: the turn never reached the embedder.\n${s.stderr()}`);
+
+    const status = await s.request({ path: "/status" });
+    assert(status.status === 503, `/status gave ${status.status} while a turn held the lock: ${status.text.slice(0, 200)}`);
+    assert(status.ms < 1500, `/status took ${status.ms} ms; the main connection waited on the turn's lock`);
+    assert(status.headers["retry-after"] === "1", `Retry-After was ${String(status.headers["retry-after"])}`);
+    assert(
+      JSON.stringify(status.json) === JSON.stringify({ error: "busy" }),
+      `body was ${status.text.slice(0, 200)}`,
+    );
+    assert(!/chamber server error/.test(s.stderr()), `a busy lock is not a server error, but stderr says:\n${s.stderr()}`);
+
+    const done = await turn;
+    assert(done.status === 200, `the turn gave ${done.status}: ${done.text.slice(0, 300)}`);
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** Rows a deliberation leaves behind, read through a connection of the test's own. */
+function deliberationRows(dbPath: string): { del: number; votes: number; spend: number; audit: number } {
+  const db = openChamberDb(dbPath);
+  try {
+    return {
+      del: count(db, `SELECT COUNT(*) AS c FROM deliberation`),
+      votes: count(db, `SELECT COUNT(*) AS c FROM faculty_vote`),
+      spend: count(db, `SELECT COUNT(*) AS c FROM spend_event WHERE channel = 'faculty'`),
+      audit: count(db, `SELECT COUNT(*) AS c FROM audit_event WHERE action = 'faculty_deliberation'`),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+test("server", "POST /deliberate while a turn holds the write lock answers 503 busy and writes nothing; the retry writes exactly one deliberation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-delib-busy-"));
+  const stub = join(dir, "slow-python");
+  writeFileSync(join(dir, "slow-python.js"), SLOW_PYTHON_JS);
+  writeFileSync(stub, `#!/bin/sh\nexec "${process.execPath}" "${join(dir, "slow-python.js")}" "$@"\n`, {
+    mode: 0o755,
+  });
+  const s = await startLiveServer({ CHAMBER_PYTHON: stub }, (dbPath) => {
+    const seed = openChamberDb(dbPath);
+    commitBelief(seed, {
+      type: "belief",
+      text: "Customers may return goods within 30 days of purchase.",
+      sources: [],
+      authorFamily: "test",
+      path: "deep",
+    });
+    seed.close();
+  });
+  try {
+    const before = deliberationRows(s.dbPath);
+    const turn = s.request({
+      method: "POST",
+      path: "/turn",
+      body: JSON.stringify({ message: "believe: Customers may return goods within 14 days of purchase." }),
+    });
+    void turn.catch(() => undefined);
+    const marker = join(dir, "embedding");
+    const deadline = Date.now() + 15_000;
+    while (!existsSync(marker) && Date.now() < deadline) {
+      await new Promise((ok) => setTimeout(ok, 25));
+    }
+    assert(existsSync(marker), `setup: the turn never reached the embedder.\n${s.stderr()}`);
+
+    const refused = await s.request({
+      method: "POST",
+      path: "/deliberate",
+      body: JSON.stringify({ kind: "other", subjectId: "x", question: "May this proceed?" }),
+    });
+    assert(refused.status === 503, `/deliberate gave ${refused.status} while a turn held the lock: ${refused.text.slice(0, 200)}`);
+    assert(JSON.stringify(refused.json) === JSON.stringify({ error: "busy" }), `body was ${refused.text.slice(0, 200)}`);
+    assert(refused.headers["retry-after"] === "1", `Retry-After was ${String(refused.headers["retry-after"])}`);
+
+    const done = await turn;
+    assert(done.status === 200, `the turn gave ${done.status}: ${done.text.slice(0, 300)}`);
+    const after = deliberationRows(s.dbPath);
+    assert(
+      JSON.stringify(after) === JSON.stringify(before),
+      `a 503 must write nothing, but the rows went from ${JSON.stringify(before)} to ${JSON.stringify(after)}`,
+    );
+
+    // The client was told to retry. The retry must leave one deliberation, not
+    // two: nothing from the refused attempt may be left to add to it.
+    const retried = await s.request({
+      method: "POST",
+      path: "/deliberate",
+      body: JSON.stringify({ kind: "other", subjectId: "x", question: "May this proceed?" }),
+    });
+    assert(retried.status === 200, `the retry gave ${retried.status}: ${retried.text.slice(0, 200)}`);
+    const final = deliberationRows(s.dbPath);
+    assert(
+      final.del === before.del + 1 && final.votes === before.votes + 5 && final.spend === before.spend + 1 && final.audit === before.audit + 1,
+      `one deliberation should add 1 deliberation, 5 votes, 1 spend and 1 audit row to ${JSON.stringify(before)}, got ${JSON.stringify(final)}`,
+    );
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("server", "POST /deliberate that fails part-way leaves no deliberation, vote, spend or audit row behind", async () => {
+  // Plant the failure in the database: the third faculty's vote cannot be
+  // inserted. That is a stand-in for any failure after the first write (a full
+  // disk, a lock taken between two statements); only the rollback is under test.
+  const s = await startLiveServer({}, (dbPath) => {
+    const seed = openChamberDb(dbPath);
+    seed.exec(
+      `CREATE TRIGGER test_refuse_third_vote BEFORE INSERT ON faculty_vote
+       WHEN NEW.faculty = 'applied_ethics'
+       BEGIN SELECT RAISE(ABORT, 'planted failure'); END`,
+    );
+    seed.close();
+  });
+  try {
+    const before = deliberationRows(s.dbPath);
+    const r = await s.request({
+      method: "POST",
+      path: "/deliberate",
+      body: JSON.stringify({ kind: "other", subjectId: "x", question: "May this proceed?" }),
+    });
+    assert(r.status === 500, `the planted failure should reach the client as 500, got ${r.status}: ${r.text.slice(0, 200)}`);
+    assert(/planted failure/.test(s.stderr()), `the failure never happened, so nothing was tested:\n${s.stderr()}`);
+    const after = deliberationRows(s.dbPath);
+    assert(
+      JSON.stringify(after) === JSON.stringify(before),
+      `a failed deliberation must leave nothing, but the rows went from ${JSON.stringify(before)} to ${JSON.stringify(after)}`,
+    );
+  } finally {
+    await s.stop();
+  }
+});
+
+test("server", "a turn whose worker cannot get the write lock answers 503 busy with Retry-After, with no server error line", async () => {
+  const s = await startLiveServer();
+  // The worker is started by the first turn. Without this one, the worker would
+  // fail while opening its connection, which is a different path (an uncaught
+  // 'error' event) from a turn that cannot get the lock.
+  const warm = await s.request({ method: "POST", path: "/turn", body: JSON.stringify({ message: "warm up" }) });
+  assert(warm.status === 200, `setup: the first turn gave ${warm.status}: ${warm.text.slice(0, 200)}`);
+  // Another connection holds the write lock for longer than the worker's 5 s wait.
+  const holder = openChamberDb(s.dbPath);
+  holder.exec("BEGIN IMMEDIATE");
+  try {
+    const r = await s.request({ method: "POST", path: "/turn", body: JSON.stringify({ message: "hello" }) });
+    assert(r.status === 503, `the turn gave ${r.status}: ${r.text.slice(0, 300)}\n${s.stderr()}`);
+    assert(r.headers["retry-after"] === "1", `Retry-After was ${String(r.headers["retry-after"])}`);
+    assert(JSON.stringify(r.json) === JSON.stringify({ error: "busy" }), `body was ${r.text.slice(0, 200)}`);
+    assert(!/chamber server error/.test(s.stderr()), `a busy lock is not a server error, but stderr says:\n${s.stderr()}`);
+  } finally {
+    holder.exec("ROLLBACK");
+    holder.close();
+    await s.stop();
+  }
+});
+
+test("server", "the /turn rate limit survives between turns, and the other thread sees what the worker wrote", async () => {
+  // capacity 1 and a one-hour refill: the second turn is refused only if the
+  // bucket from the first is still there, i.e. the worker is one long-lived thread.
+  const s = await startLiveServer({
+    CHAMBER_SURFACE_RATE_CAPACITY: "1",
+    CHAMBER_SURFACE_RATE_REFILL_MS: "3600000",
+  });
+  try {
+    const first = await s.request({
+      method: "POST",
+      path: "/turn",
+      body: JSON.stringify({ message: "believe: the audit store is SQLite" }),
+    });
+    assert(first.status === 200 && "turnId" in (first.json as object), `first turn: ${first.status} ${first.text.slice(0, 200)}`);
+    const second = await s.request({ method: "POST", path: "/turn", body: JSON.stringify({ message: "hello again" }) });
+    const refused = second.json as { ok?: boolean; error?: string };
+    assert(
+      second.status === 200 && refused.ok === false && /Rate limited/.test(refused.error ?? ""),
+      `second turn must be rate limited: ${second.status} ${second.text.slice(0, 200)}`,
+    );
+    // /status reads on the server's own connection; the belief was written on the worker's.
+    const status = await s.request({ path: "/status" });
+    assert(((status.json as { beliefs?: number }).beliefs ?? 0) >= 1, `main thread sees: ${status.text.slice(0, 200)}`);
+  } finally {
+    await s.stop();
+  }
+});
+
+test("server", "a turn run on the worker still posts its pending write to the Slack ops channel", async () => {
+  // registerSlackPendingHook() registers a listener in the module that holds it.
+  // proposeWrite now runs in the worker, so the worker has to register it too;
+  // the main thread's registration can no longer fire. Observed through a curl
+  // shim: the card is posted with the token on curl's stdin.
+  const dir = mkdtempSync(join(tmpdir(), "chamber-slackshim-"));
+  writeCurlShim(dir);
+  const s = await startLiveServer({
+    PATH: `${dir}:${process.env.PATH ?? ""}`,
+    CHAMBER_SHIM_DIR: dir,
+    SLACK_BOT_TOKEN: "SHIMSECRET-worker-slack",
+    CHAMBER_SLACK_OPS_CHANNEL: "C0OPS",
+  });
+  try {
+    const r = await s.request({
+      method: "POST",
+      path: "/turn",
+      body: JSON.stringify({ message: "please remember I prefer tea" }),
+    });
+    assert(r.status === 200, `turn: ${r.status} ${r.text.slice(0, 300)}`);
+    const calls = shimCalls(dir);
+    assert(
+      calls.some((c) => c.stdin.includes("chat.postMessage") && c.stdin.includes("SHIMSECRET-worker-slack")),
+      `no Slack card was posted; curl calls: ${JSON.stringify(calls.map((c) => c.argv))}\n${s.stderr()}`,
+    );
+  } finally {
+    await s.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("server", "with an in-memory database the turn runs inline, because a thread cannot share it", async () => {
+  const s = await startLiveServer({ CHAMBER_DB: ":memory:" });
+  try {
+    const r = await s.request({ method: "POST", path: "/turn", body: JSON.stringify({ message: "hello" }) });
+    assert(r.status === 200 && "turnId" in (r.json as object), `inline turn: ${r.status} ${r.text.slice(0, 300)}`);
+  } finally {
+    await s.stop();
+  }
+});
+
+test("tools", "the CLI shows the sandbox refusal with its opt-out, and tool-synth exits non-zero", () => {
+  // The refusal text lives in SandboxResult.error. A CLI that prints only
+  // ok/backend/exit leaves the operator with "ok=false" and no way out.
+  const hasBwrap = spawnSync("which", ["bwrap"], { encoding: "utf8" }).status === 0;
+  if (hasBwrap) {
+    console.log("  (skipped: bwrap is on PATH, so the default may not refuse here)");
+    return;
+  }
+  const way = "Set CHAMBER_SANDBOX_REQUIRED=0 to run tool code without isolation.";
+  const dir = mkdtempSync(join(tmpdir(), "chamber-cli-refusal-"));
+  try {
+    const env: NodeJS.ProcessEnv = { ...process.env, CHAMBER_DB: join(dir, "t.sqlite") };
+    delete env.CHAMBER_SANDBOX_REQUIRED;
+    delete env.CHAMBER_SANDBOX_BACKEND;
+    const cli = (args: string[]): ReturnType<typeof spawnSync> =>
+      spawnSync(process.execPath, ["--experimental-strip-types", CLI_PATH, ...args], {
+        encoding: "utf8",
+        timeout: 30_000,
+        env,
+      });
+
+    const run = cli(["tool-run", "sha256", "abc"]);
+    assert(run.error === undefined, `launch failed: ${run.error}`);
+    assert(run.status === 1, `tool-run: expected exit 1, got ${run.status}`);
+    assert(
+      String(run.stderr).split("\n").some((line) => line.startsWith("sandbox required") && line.endsWith(way)),
+      `tool-run: stderr must carry the refusal as its own line, got ${JSON.stringify(run.stderr)}`,
+    );
+
+    const st = cli(["sandbox-test"]);
+    assert(st.error === undefined, `launch failed: ${st.error}`);
+    assert(st.status === 1, `sandbox-test: expected exit 1, got ${st.status}`);
+    const parsed = JSON.parse(String(st.stdout)) as { ok?: boolean; error?: string };
+    assert(parsed.ok === false, `sandbox-test: ok must be false, got ${JSON.stringify(parsed)}`);
+    assert(
+      typeof parsed.error === "string" && parsed.error.endsWith(way),
+      `sandbox-test: JSON error must end with the way out, got ${JSON.stringify(parsed.error)}`,
+    );
+
+    const syn = cli(["tool-synth", "foo", "--", "console.log(1)"]);
+    assert(syn.error === undefined, `launch failed: ${syn.error}`);
+    assert(syn.status === 1, `tool-synth: a rejected synthesis must exit 1, got ${syn.status}`);
+    assert(String(syn.stdout).includes(way), `tool-synth: output must still carry the refusal, got ${JSON.stringify(syn.stdout)}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ─── THE RUNNERS ENFORCE THE TALK ALLOWLIST (slack_runner.ts, discord_runner.ts)
+
+/*
+ * The predicates above can be right while a runner never calls them: that is
+ * how a guard written down is never reached. These tests run the real runner
+ * modules. Their two dependencies, @slack/bolt and discord.js, are replaced by
+ * stubs through a module-resolution hook (`--import` of a file that calls
+ * `module.register`), so no network and no token is involved: each stub only
+ * records the handlers the runner registers, and a driver script then calls
+ * those handlers with fake events and prints what the bot said.
+ */
+
+const RUNNER_HOOKS = `
+export async function resolve(specifier, context, nextResolve) {
+  if (specifier === "@slack/bolt") {
+    return { url: new URL("./bolt_stub.mjs", import.meta.url).href, shortCircuit: true };
+  }
+  if (specifier === "discord.js") {
+    return { url: new URL("./discord_stub.mjs", import.meta.url).href, shortCircuit: true };
+  }
+  return nextResolve(specifier, context);
+}
+`;
+
+const RUNNER_REGISTER = `
+import { register } from "node:module";
+register("./hooks.mjs", import.meta.url);
+`;
+
+const BOLT_STUB = `
+globalThis.__stub = { handlers: {} };
+export class App {
+  constructor(options) { globalThis.__stub.options = options; }
+  event(name, fn) { globalThis.__stub.handlers["event:" + name] = fn; }
+  message(fn) { globalThis.__stub.handlers.message = fn; }
+  command(name, fn) { globalThis.__stub.handlers["command:" + name] = fn; }
+  action(name, fn) { globalThis.__stub.handlers["action:" + name] = fn; }
+  async start() {}
+}
+`;
+
+const DISCORD_STUB = `
+globalThis.__stub = { handlers: {} };
+export const GatewayIntentBits = { Guilds: 1, GuildMessages: 2, GuildMessageReactions: 4, MessageContent: 8, DirectMessages: 16 };
+export const Partials = { Channel: "Channel", Message: "Message", Reaction: "Reaction" };
+export const Events = {
+  ClientReady: "ready", Error: "error", ShardReconnecting: "shardReconnecting", ShardResume: "shardResume",
+  MessageCreate: "messageCreate", InteractionCreate: "interactionCreate", MessageReactionAdd: "messageReactionAdd",
+};
+export const MessageFlags = { Ephemeral: 64 };
+export const ActivityType = { Watching: 3 };
+export const Routes = { applicationGuildCommands: () => "g", applicationCommands: () => "c" };
+export class REST { setToken() { return this; } async put() {} }
+export class SlashCommandBuilder {
+  setName() { return this; }
+  setDescription() { return this; }
+  addStringOption(build) {
+    build({ setName() { return this; }, setDescription() { return this; }, setRequired() { return this; } });
+    return this;
+  }
+  toJSON() { return {}; }
+}
+export class Client {
+  constructor() { this.user = { id: "UBOT", tag: "bot#0001" }; }
+  once() {}
+  on(event, fn) { globalThis.__stub.handlers[event] = fn; }
+  async login() {}
+}
+`;
+
+const SLACK_DRIVER = `
+await import(process.env.RUNNER);
+const deadline = Date.now() + 15000;
+while (!globalThis.__stub.handlers["command:/chamber"] && Date.now() < deadline) {
+  await new Promise((r) => setTimeout(r, 25));
+}
+const h = globalThis.__stub.handlers;
+const user = process.env.TEST_USER;
+const said = [];
+const say = async (m) => { said.push(m.text); };
+const responded = [];
+await h["event:app_mention"]({ event: { user, text: "<@UBOT> hello there", channel: "C1", ts: "1.1" }, say });
+await h.message({ message: { channel_type: "im", user, text: "hello there", channel: "D1" }, say });
+await h["command:/chamber"]({
+  command: { user_id: user, channel_id: "C1", text: "status" },
+  ack: async () => {},
+  respond: async (m) => { responded.push(m.text); },
+  client: { chat: { postMessage: async () => ({}) } },
+});
+console.log("DRIVE " + JSON.stringify({ said, responded }));
+process.exit(0);
+`;
+
+const DISCORD_DRIVER = `
+await import(process.env.RUNNER);
+const deadline = Date.now() + 15000;
+while (!globalThis.__stub.handlers.interactionCreate && Date.now() < deadline) {
+  await new Promise((r) => setTimeout(r, 25));
+}
+const h = globalThis.__stub.handlers;
+const user = process.env.TEST_USER;
+const out = [];
+const channel = (id) => ({ id, sendTyping: async () => {}, send: async (o) => { out.push(o.content); } });
+const message = (guild, channelId, mentioned) => ({
+  author: { bot: false, id: user }, webhookId: null, system: false, guild,
+  channel: channel(channelId), mentions: { has: () => mentioned },
+  content: "hello there", attachments: new Map(),
+  reply: async (o) => { out.push(o.content); },
+});
+await h.messageCreate(message(null, "D1", false));
+const dm = out.splice(0);
+await h.messageCreate(message({ id: "G1" }, "C1", true));
+const mention = out.splice(0);
+await h.messageCreate(message({ id: "G1" }, "C9", false));
+const free = out.splice(0);
+await h.interactionCreate({
+  isChatInputCommand: () => true, commandName: "chamber", user: { id: user },
+  options: { getString: () => "status" }, channelId: "C1", guild: null, channel: null,
+  isButton: () => false,
+  reply: async (o) => { out.push(o.content); },
+  deferReply: async () => {},
+  editReply: async (o) => { out.push(typeof o === "string" ? o : o.content); },
+});
+const slash = out.splice(0);
+console.log("DRIVE " + JSON.stringify({ dm, mention, free, slash }));
+process.exit(0);
+`;
+
+/** Run a real runner against the stubs; returns what the driver printed, stderr and how many sessions the database holds. */
+function driveRunner(
+  kind: "slack" | "discord",
+  env: Record<string, string>,
+  user: string,
+): { drive: Record<string, string[]>; stderr: string; sessions: number } {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-runner-"));
+  try {
+    writeFileSync(join(dir, "hooks.mjs"), RUNNER_HOOKS);
+    writeFileSync(join(dir, "register.mjs"), RUNNER_REGISTER);
+    writeFileSync(join(dir, "bolt_stub.mjs"), BOLT_STUB);
+    writeFileSync(join(dir, "discord_stub.mjs"), DISCORD_STUB);
+    const driver = join(dir, "driver.mjs");
+    writeFileSync(driver, kind === "slack" ? SLACK_DRIVER : DISCORD_DRIVER);
+    const dbPath = join(dir, "runner.sqlite");
+    const runner = pathToFileURL(
+      join(dirname(fileURLToPath(import.meta.url)), `../src/${kind}_runner.ts`),
+    ).href;
+    const base: Record<string, string | undefined> = { ...process.env };
+    for (const key of CONFIG_ENV_KEYS) delete base[key];
+    for (const key of [
+      "CHAMBER_SLACK_ALLOWED_USERS",
+      "CHAMBER_DISCORD_ALLOWED_USERS",
+      "DISCORD_ALLOWED_USERS",
+      "CHAMBER_DISCORD_FREE_CHANNELS",
+      "CHAMBER_SLACK_OPS_CHANNEL",
+      "CHAMBER_DISCORD_OPS_CHANNEL",
+    ]) {
+      delete base[key];
+    }
+    const r = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", "--import", pathToFileURL(join(dir, "register.mjs")).href, driver],
+      {
+        encoding: "utf8",
+        timeout: 60_000,
+        env: {
+          ...base,
+          CHAMBER_DB: dbPath,
+          CHAMBER_CONFIG: join(dir, "config.json"),
+          SLACK_BOT_TOKEN: "stub-bot",
+          SLACK_APP_TOKEN: "stub-app",
+          DISCORD_BOT_TOKEN: "stub-bot",
+          RUNNER: runner,
+          TEST_USER: user,
+          ...env,
+        },
+      },
+    );
+    const line = (r.stdout ?? "").split("\n").find((l) => l.startsWith("DRIVE "));
+    assert(line !== undefined, `the driver printed no result (exit ${r.status}):\n${r.stdout}\n${r.stderr}`);
+    const db = openChamberDb(dbPath);
+    try {
+      const sessions = (db.prepare(`SELECT COUNT(*) AS c FROM session`).get() as { c: number }).c;
+      return {
+        drive: JSON.parse(line.slice("DRIVE ".length)) as Record<string, string[]>,
+        stderr: r.stderr ?? "",
+        sessions,
+      };
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("slack", "the Slack runner refuses a user who is not on CHAMBER_SLACK_ALLOWED_USERS at mentions, DMs and /chamber", () => {
+  const empty = driveRunner("slack", {}, "U_ANYONE");
+  assert(
+    /chamber: CHAMBER_SLACK_ALLOWED_USERS is empty, so nobody can talk to this bot/.test(empty.stderr),
+    `an empty list must be announced at startup:\n${empty.stderr}`,
+  );
+  const unlisted = driveRunner("slack", { CHAMBER_SLACK_ALLOWED_USERS: "U_OK" }, "U_BAD");
+  assert(
+    !/is empty, so nobody/.test(unlisted.stderr),
+    `a configured list must not print the empty-list warning:\n${unlisted.stderr}`,
+  );
+  for (const [label, run] of [["empty list", empty], ["unlisted user", unlisted]] as const) {
+    assert(
+      JSON.stringify(run.drive.said) === JSON.stringify([SLACK_TALK_REFUSAL, SLACK_TALK_REFUSAL]),
+      `${label}: mention and DM must each be refused, got ${JSON.stringify(run.drive.said)}`,
+    );
+    assert(
+      JSON.stringify(run.drive.responded) === JSON.stringify([SLACK_TALK_REFUSAL]),
+      `${label}: /chamber must be refused, got ${JSON.stringify(run.drive.responded)}`,
+    );
+    assert(run.sessions === 0, `${label}: a refused user must not start a turn, ${run.sessions} session(s) exist`);
+  }
+  const listed = driveRunner("slack", { CHAMBER_SLACK_ALLOWED_USERS: "U_OK" }, "U_OK");
+  assert(
+    listed.drive.said!.length === 2 && listed.drive.said!.every((t) => t !== SLACK_TALK_REFUSAL && t.length > 0),
+    `a listed user must be answered: ${JSON.stringify(listed.drive.said)}`,
+  );
+  assert(
+    listed.drive.responded!.length === 1 && listed.drive.responded![0] !== SLACK_TALK_REFUSAL,
+    `a listed user's /chamber must be answered: ${JSON.stringify(listed.drive.responded)}`,
+  );
+  assert(listed.sessions >= 1, "a listed user's mention must have run a turn");
+});
+
+test("discord", "the Discord runner refuses a user who is not on CHAMBER_DISCORD_ALLOWED_USERS at messages, mentions and /chamber", () => {
+  const refusal = "You are not on `CHAMBER_DISCORD_ALLOWED_USERS`.";
+  const env = { CHAMBER_DISCORD_FREE_CHANNELS: "C9" };
+  const empty = driveRunner("discord", env, "u_anyone");
+  assert(
+    /chamber: CHAMBER_DISCORD_ALLOWED_USERS is empty, so nobody can talk to this bot/.test(empty.stderr),
+    `an empty list must be announced at startup:\n${empty.stderr}`,
+  );
+  const unlisted = driveRunner("discord", { ...env, CHAMBER_DISCORD_ALLOWED_USERS: "u_ok" }, "u_bad");
+  assert(
+    !/is empty, so nobody/.test(unlisted.stderr),
+    `a configured list must not print the empty-list warning:\n${unlisted.stderr}`,
+  );
+  for (const [label, run] of [["empty list", empty], ["unlisted user", unlisted]] as const) {
+    assert(JSON.stringify(run.drive.dm) === JSON.stringify([refusal]), `${label}: DM got ${JSON.stringify(run.drive.dm)}`);
+    assert(JSON.stringify(run.drive.mention) === JSON.stringify([refusal]), `${label}: mention got ${JSON.stringify(run.drive.mention)}`);
+    assert(
+      run.drive.free!.length === 0,
+      `${label}: a free-channel message that did not address the bot must get no reply at all, got ${JSON.stringify(run.drive.free)}`,
+    );
+    assert(JSON.stringify(run.drive.slash) === JSON.stringify([refusal]), `${label}: /chamber got ${JSON.stringify(run.drive.slash)}`);
+    assert(run.sessions === 0, `${label}: a refused user must not start a turn, ${run.sessions} session(s) exist`);
+  }
+  const listed = driveRunner("discord", { ...env, CHAMBER_DISCORD_ALLOWED_USERS: "u_ok" }, "u_ok");
+  for (const key of ["dm", "mention", "free", "slash"] as const) {
+    const got = listed.drive[key]!;
+    assert(got.length >= 1 && got.every((t) => t !== refusal), `a listed user must be answered at ${key}: ${JSON.stringify(got)}`);
+  }
+  assert(listed.sessions >= 1, "a listed user's message must have run a turn");
 });
 
 // ─── report ──────────────────────────────────────────────────────────────────
@@ -12413,6 +22770,7 @@ function serverProbe(
         PORT: String(port),
         CHAMBER_BIND: "127.0.0.1",
         CHAMBER_DB: ":memory:",
+        CHAMBER_CONFIG: join(tmpdir(), "chamber-no-such-config-probe.json"),
         ...overrides,
       },
     },
@@ -12862,8 +23220,709 @@ test("audit", "a skill refusal survives the rollback that refuses it", () => {
   assert(verifyAuditChain(db).ok, "the chain must still verify");
 });
 
+test("pins", "a failed vector write leaves no hash that a later ingest would skip", () => {
+  const db = freshDb();
+  const dir = mkdtempSync(join(tmpdir(), "chamber-skip-atomic-"));
+  const file = join(dir, "note.md");
+  const TWO = "# Note\n\nalpha body one\n\n## Two\n\nbeta body two\n";
+  writeFileSync(file, TWO);
+  const first = ingestDirectory(db, dir, { embedBatch: minilmVectors });
+  assert(first.passages === 2, `setup: expected 2 passages, got ${first.passages}`);
+  writeFileSync(file, TWO.replace("beta body two", "beta body edited"));
+  db.exec(
+    `CREATE TRIGGER fail_embed BEFORE INSERT ON vector_embedding
+     BEGIN SELECT RAISE(ABORT, 'boom'); END`,
+  );
+  let threw = false;
+  try {
+    try {
+      ingestDirectory(db, dir, { embedBatch: minilmVectors });
+    } catch {
+      threw = true;
+    }
+  } finally {
+    db.exec(`DROP TRIGGER IF EXISTS fail_embed`);
+  }
+  assert(threw, "the re-ingest must throw while the vector write is refused");
+  const bodies: string[] = [];
+  ingestDirectory(db, dir, {
+    embedBatch: (texts) => {
+      bodies.push(...texts);
+      return minilmVectors(texts);
+    },
+  });
+  assert(
+    bodies.length === 1 && bodies[0]!.includes("beta body edited"),
+    `the edited passage was skipped: embedder saw ${JSON.stringify(bodies)}`,
+  );
+  const row = db
+    .prepare(
+      `SELECT d.body, e.model FROM vector_document d
+       JOIN vector_embedding e ON e.document_id = d.id
+       WHERE d.body LIKE '%beta body%'`,
+    )
+    .get() as { body: string; model: string };
+  assert(row.body.includes("beta body edited"), `stored body: ${row.body}`);
+  assert(row.model === MINILM_MODEL, `stored model: ${row.model}`);
+});
+
 // From here the tally is fixed: `registered` and `results` are read below, so
 // a test declared past this line cannot appear on either side of the summary.
+
+test("embedder", "stdin groups stay in order and an oversized text throws before spawn", () => {
+  const one = chunkJsonStdin(["aa", "bb", "cc"], 1000);
+  assert(one.length === 1 && one[0]!.join() === "aa,bb,cc", JSON.stringify(one));
+  const pair = Buffer.byteLength(JSON.stringify(["aa", "bb"]), "utf8");
+  const tight = chunkJsonStdin(["aa", "bb", "cc"], pair);
+  assert(tight.length === 2 && tight.flat().join("") === "aabbcc", JSON.stringify(tight));
+
+  const huge = "x".repeat(STDIN_CAP_BYTES);
+  for (const texts of [[huge], ["ok", huge]]) {
+    let msg = "";
+    try {
+      chunkJsonStdin(texts, STDIN_CAP_BYTES);
+    } catch (e) {
+      msg = e instanceof Error ? e.message : String(e);
+    }
+    const n = Buffer.byteLength(JSON.stringify([huge]), "utf8");
+    assert(msg === `stdin cap exceeded (${n} > ${STDIN_CAP_BYTES} bytes)`, msg);
+  }
+
+  const wide = "\u4e00".repeat(5000);
+  assert(wide.length < STDIN_CAP_BYTES, "setup: javascript length is under the cap");
+  let wideMsg = "";
+  try {
+    chunkJsonStdin([wide], STDIN_CAP_BYTES);
+  } catch (e) {
+    wideMsg = e instanceof Error ? e.message : String(e);
+  }
+  assert(wideMsg.includes(String(STDIN_CAP_BYTES)) && wideMsg.startsWith("stdin cap exceeded"), wideMsg);
+
+  for (const run of [() => embedMinilm(huge), () => embedMinilmBatch([huge])]) {
+    let msg = "";
+    try {
+      run();
+    } catch (e) {
+      msg = e instanceof Error ? e.message : String(e);
+    }
+    assert(msg.startsWith("stdin cap exceeded"), msg);
+    assert(!/spawn|ENOENT|python/i.test(msg), msg);
+  }
+});
+
+test("embedder", "a long embedder argument is refused before the model is imported", () => {
+  const script = fileURLToPath(new URL("../scripts/embed_minilm.py", import.meta.url));
+  const run = spawnSync(embedPython(), [script, "x".repeat(2049)], { encoding: "utf8" });
+  assert(run.status === 2, `status ${run.status} stderr ${run.stderr}`);
+  assert(
+    (run.stderr || "").trim() ===
+      "refusing an argument longer than 2048 characters; pass the JSON array on stdin: --json -",
+    run.stderr,
+  );
+});
+
+test("embedder", "--serve refuses a long argument before importing the model", () => {
+  const script = fileURLToPath(new URL("../scripts/embed_minilm.py", import.meta.url));
+  const bare = spawnSync(embedPython(), [script], { encoding: "utf8" });
+  assert(bare.status === 2, `status ${bare.status} stderr ${bare.stderr}`);
+  assert((bare.stderr || "").includes("--serve"), bare.stderr);
+
+  const run = spawnSync(
+    embedPython(),
+    ["-X", "importtime", script, "--serve", "x".repeat(2049)],
+    { encoding: "utf8" },
+  );
+  assert(run.status === 2, `status ${run.status} stderr ${run.stderr}`);
+  assert(
+    (run.stderr || "").includes(
+      "refusing an argument longer than 2048 characters; pass the JSON array on stdin: --json -",
+    ),
+    run.stderr,
+  );
+  assert(!(run.stderr || "").includes("numpy"), run.stderr);
+});
+
+test("embedder", "embedMinilmBatch spawns once per stdin group and drops a partial result", () => {
+  const piece = "p".repeat(4500);
+  const texts = [piece + "A", piece + "B", piece + "C"];
+  const expected = chunkJsonStdin(texts, STDIN_CAP_BYTES);
+  assert(expected.length === 2, `setup: expected two groups, got ${expected.length}`);
+  const calls: string[] = [];
+  const vectors = embedMinilmBatch(texts, (payload) => {
+    calls.push(payload);
+    assert(Buffer.byteLength(payload, "utf8") <= STDIN_CAP_BYTES, String(Buffer.byteLength(payload, "utf8")));
+    const group = JSON.parse(payload) as string[];
+    return group.map(() => [0.25]);
+  });
+  assert(calls.length === expected.length, JSON.stringify(calls.map((c) => c.length)));
+  assert(
+    calls.flatMap((p) => JSON.parse(p) as string[]).join("|") === texts.join("|"),
+    "payloads reordered the texts",
+  );
+  assert(vectors.length === 3, String(vectors.length));
+
+  let thrown = "";
+  try {
+    embedMinilmBatch(texts, (payload) => {
+      const group = JSON.parse(payload) as string[];
+      if (group.length === expected[1]!.length && group[0] === expected[1]![0]) {
+        throw new Error("second spawn failed");
+      }
+      return group.map(() => [0.5]);
+    });
+  } catch (e) {
+    thrown = e instanceof Error ? e.message : String(e);
+  }
+  assert(thrown === "second spawn failed", thrown);
+
+  let short = "";
+  try {
+    embedMinilmBatch(["one", "two"], () => [[0.5]]);
+  } catch (e) {
+    short = e instanceof Error ? e.message : String(e);
+  }
+  assert(short.includes("returned 1 vectors for 2 texts"), short);
+});
+
+function writeMinilmStub(dir: string): string {
+  const file = join(dir, "minilm-stub.cjs");
+  writeFileSync(
+    file,
+    [
+      "const fs = require('fs');",
+      "const log = process.argv[2];",
+      "const mode = process.argv[3] || 'stay';",
+      "fs.appendFileSync(log, 'start ' + process.pid + '\\n');",
+      "let buf = '';",
+      "let replies = 0;",
+      "const trunc = JSON.stringify({ chamber_truncation: { limit: 256, passages: 1, of: 1, tokens_dropped: 4, longest: 260 } });",
+      "function reply(group) {",
+      "  replies += 1;",
+      "  if (mode === 'crash-first' || (mode === 'crash-second' && replies === 2)) {",
+      "    process.stderr.write(mode + '\\n');",
+      "    process.exit(9);",
+      "  }",
+      "  if (mode === 'close-stdout-second' && replies === 2) {",
+      "    process.stdout.end();",
+      "    return;",
+      "  }",
+      "  if (mode === 'late-stderr') {",
+      "    const late = \"setTimeout(() => process.stderr.write('late-stderr\\\\n'), 200)\";",
+      "    require('child_process').spawn(process.execPath, ['-e', late], { stdio: ['ignore', 'ignore', 'inherit'] });",
+      "    process.exit(7);",
+      "  }",
+      "  if (mode === 'truncate') process.stderr.write(trunc + '\\n');",
+      "  if (mode === 'bad-second-line' && replies === 2) {",
+      "    process.stdout.write('not-json\\n');",
+      "    return;",
+      "  }",
+      "  const vecs = group.map((_, i) => [replies, i, 1]);",
+      "  const out = () => process.stdout.write(JSON.stringify(vecs) + '\\n');",
+      "  if (mode === 'bad-second-line') setTimeout(out, 300);",
+      "  else out();",
+      
+      "  if (mode === 'exit-after-reply') process.exit(0);",
+      "}",
+      "process.stdin.on('data', (chunk) => {",
+      "  buf += chunk.toString('utf8');",
+      "  let nl;",
+      "  while ((nl = buf.indexOf('\\n')) >= 0) {",
+      "    const line = buf.slice(0, nl);",
+      "    buf = buf.slice(nl + 1);",
+      "    if (line === '') continue;",
+      "    let group;",
+      "    try { group = JSON.parse(line); } catch (e) { process.stderr.write('not-json\\n'); process.exit(2); }",
+      "    reply(group);",
+      "  }",
+      "});",
+      "if (mode === 'ignore-term') process.on('SIGTERM', () => {});",
+      "const lingers = mode === 'ignore-eof' || mode === 'ignore-term' || mode === 'close-stdout-second';",
+      "if (lingers) setInterval(() => {}, 500);",
+      "process.stdin.on('end', () => {",
+      "  if (mode === 'ignore-eof' || mode === 'close-stdout-second') return;",
+      "  if (mode === 'truncate-on-end') process.stderr.write(trunc + '\\n');",
+      "  process.exit(0);",
+      "});",
+    ].join("\n"),
+  );
+  return file;
+}
+
+function stubCommand(dir: string, mode: string): { command: string[]; log: string } {
+  const log = join(dir, `log-${mode}`);
+  return { command: [process.execPath, writeMinilmStub(dir), log, mode], log };
+}
+
+function startLines(log: string): string[] {
+  try {
+    return readFileSync(log, "utf8").split("\n").filter((ln) => ln.startsWith("start "));
+  } catch {
+    return [];
+  }
+}
+
+test("embedder", "one session serves two stdin groups from one process", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-session-"));
+  const { command, log } = stubCommand(dir, "stay");
+  const session = createMinilmSession({ command });
+  const piece = "p".repeat(4500);
+  const texts = [piece + "A", piece + "B", piece + "C"];
+  const expected = chunkJsonStdin(texts, STDIN_CAP_BYTES);
+  assert(expected.length === 2, `setup: expected two groups, got ${expected.length}`);
+  try {
+    const vectors = embedMinilmBatch(texts, (payload) => {
+      assert(Buffer.byteLength(payload, "utf8") <= STDIN_CAP_BYTES, payload.length.toString());
+      return session.send(payload);
+    });
+    assert(vectors.length === 3, String(vectors.length));
+    assert(vectors[0]![0] === 1, JSON.stringify(vectors[0]));
+    assert(vectors[2]![0] === 2, JSON.stringify(vectors[2]));
+    assert(startLines(log).length === 1, readFileSync(log, "utf8"));
+  } finally {
+    session.close();
+  }
+});
+
+test("embedder", "a child that dies on the second group discards the first reply", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-session-"));
+  const { command } = stubCommand(dir, "crash-second");
+  const session = createMinilmSession({ command });
+  const piece = "p".repeat(4500);
+  const texts = [piece + "A", piece + "B", piece + "C"];
+  let thrown = "";
+  try {
+    embedMinilmBatch(texts, (payload) => session.send(payload));
+  } catch (err) {
+    thrown = err instanceof Error ? err.message : String(err);
+  } finally {
+    session.close();
+  }
+  assert(thrown.includes("embed_minilm failed (9):"), thrown);
+  assert(thrown.includes("crash-second"), thrown);
+});
+
+test("embedder", "a child that never replies is not started again", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-session-"));
+  const { command, log } = stubCommand(dir, "crash-first");
+  const session = createMinilmSession({ command });
+  let first = "";
+  let second = "";
+  try {
+    try {
+      session.send(JSON.stringify(["a"]));
+    } catch (err) {
+      first = err instanceof Error ? err.message : String(err);
+    }
+    try {
+      session.send(JSON.stringify(["b"]));
+    } catch (err) {
+      second = err instanceof Error ? err.message : String(err);
+    }
+  } finally {
+    session.close();
+  }
+  assert(first.includes("embed_minilm failed (9):"), first);
+  assert(first.includes("crash-first"), first);
+  assert(second.includes("embed_minilm: session is dead"), second);
+  assert(startLines(log).length === 1, readFileSync(log, "utf8"));
+});
+
+test("embedder", "a child that has replied may be replaced once", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-session-"));
+  const { command, log } = stubCommand(dir, "exit-after-reply");
+  const session = createMinilmSession({ command });
+  let third = "";
+  try {
+    const first = session.send(JSON.stringify(["a"]));
+    const second = session.send(JSON.stringify(["b"]));
+    assert(first.length === 1 && second.length === 1, "both replies must return");
+    try {
+      session.send(JSON.stringify(["c"]));
+    } catch (err) {
+      third = err instanceof Error ? err.message : String(err);
+    }
+  } finally {
+    session.close();
+  }
+  assert(third.includes("embed_minilm: session is dead"), third);
+  assert(startLines(log).length === 2, readFileSync(log, "utf8"));
+});
+
+test("embedder", "stop kills the child and close refuses a later send", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-session-"));
+  const { command, log } = stubCommand(dir, "stay");
+  const session = createMinilmSession({ command });
+  session.send(JSON.stringify(["a"]));
+  session.stop();
+  session.send(JSON.stringify(["b"]));
+  session.stop();
+  let third = "";
+  try {
+    session.send(JSON.stringify(["c"]));
+  } catch (err) {
+    third = err instanceof Error ? err.message : String(err);
+  }
+  const pid = Number(startLines(log)[0]!.split(" ")[1]);
+  session.close();
+  session.close();
+  let alive = true;
+  try {
+    process.kill(pid, 0);
+  } catch {
+    alive = false;
+  }
+  let after = "";
+  try {
+    session.send(JSON.stringify(["d"]));
+  } catch (err) {
+    after = err instanceof Error ? err.message : String(err);
+  }
+  assert(third.includes("embed_minilm: session is dead"), third);
+  assert(startLines(log).length === 2, readFileSync(log, "utf8"));
+  assert(alive === false, `pid ${pid} still running`);
+  assert(after.includes("embed_minilm: session is closed"), after);
+  assert(session.cleanupError === undefined, String(session.cleanupError));
+});
+
+test("embedder", "close waits out a child that ignores stdin end, then SIGKILL", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-session-"));
+  const { command, log } = stubCommand(dir, "ignore-eof");
+  const session = createMinilmSession({ command });
+  session.send(JSON.stringify(["a"]));
+  const pid = Number(startLines(log)[0]!.split(" ")[1]);
+  const t0 = Date.now();
+  session.close();
+  const dt = Date.now() - t0;
+  let alive = true;
+  try {
+    process.kill(pid, 0);
+  } catch {
+    alive = false;
+  }
+  assert(dt >= 1000, `close returned in ${dt}ms`);
+  assert(dt < 8000, `close took ${dt}ms`);
+  assert(alive === false, `pid ${pid} still running`);
+  assert(session.cleanupError === undefined, String(session.cleanupError));
+});
+
+test("embedder", "a session that never sends does not spawn", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-session-"));
+  const { command, log } = stubCommand(dir, "stay");
+  const session = createMinilmSession({ command });
+  session.close();
+  session.close();
+  let thrown = "";
+  try {
+    session.send(JSON.stringify(["a"]));
+  } catch (err) {
+    thrown = err instanceof Error ? err.message : String(err);
+  }
+  assert(thrown.includes("embed_minilm: session is closed"), thrown);
+  assert(startLines(log).length === 0, startLines(log).join(","));
+});
+
+assert(typeof noteMinilmStderr === "function");
+
+test("embedder", "truncation on stderr is counted once, including a line that arrives at close", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-session-"));
+  resetMinilmProbe();
+  const early = stubCommand(dir, "truncate");
+  const earlySession = createMinilmSession({ command: early.command });
+  try {
+    earlySession.send(JSON.stringify(["a"]));
+    const seen = minilmTruncationSeen();
+    assert(seen?.passages === 1 && seen.tokensDropped === 4, JSON.stringify(seen));
+  } finally {
+    earlySession.close();
+  }
+  assert(minilmTruncationSeen()?.passages === 1, JSON.stringify(minilmTruncationSeen()));
+
+  resetMinilmProbe();
+  const late = stubCommand(dir, "truncate-on-end");
+  const lateSession = createMinilmSession({ command: late.command });
+  lateSession.send(JSON.stringify(["a"]));
+  assert(minilmTruncationSeen() === null, JSON.stringify(minilmTruncationSeen()));
+  lateSession.close();
+  assert(minilmTruncationSeen()?.passages === 1, JSON.stringify(minilmTruncationSeen()));
+  resetMinilmProbe();
+});
+
+
+test("embedder", "a bad reply kills the child so the session may spawn once more", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-session-"));
+  const { command, log } = stubCommand(dir, "bad-second-line");
+  const session = createMinilmSession({ command });
+  let second = "";
+  let third: number[][];
+  try {
+    session.send(JSON.stringify(["a"]));
+    try {
+      session.send(JSON.stringify(["b"]));
+    } catch (err) {
+      second = err instanceof Error ? err.message : String(err);
+    }
+    third = session.send(JSON.stringify(["c"]));
+  } finally {
+    session.close();
+  }
+  assert(second.includes("embed_minilm: expected a JSON array of vectors"), second);
+  assert(third.length === 1 && third[0]![0] === 1, JSON.stringify(third));
+  assert(startLines(log).length === 2, readFileSync(log, "utf8"));
+});
+
+test("embedder", "a missing interpreter reports spawn error and close stays safe", () => {
+  const session = createMinilmSession({
+    command: ["/nonexistent/python3", "embed_minilm.py", "--serve"],
+  });
+  let thrown = "";
+  try {
+    session.send(JSON.stringify(["a"]));
+  } catch (err) {
+    thrown = err instanceof Error ? err.message : String(err);
+  }
+  assert(thrown.includes("embed_minilm failed (null):"), thrown);
+  assert(
+    thrown.includes("ENOENT") || thrown.toLowerCase().includes("nonexistent"),
+    thrown,
+  );
+  session.close();
+  session.close();
+  let after = "";
+  try {
+    session.send(JSON.stringify(["b"]));
+  } catch (err) {
+    after = err instanceof Error ? err.message : String(err);
+  }
+  assert(after.includes("embed_minilm: session is closed"), after);
+});
+
+
+test("embedder", "a child that closes stdout fails the request without waiting out the timeout", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-session-"));
+  const { command, log } = stubCommand(dir, "close-stdout-second");
+  const session = createMinilmSession({ command });
+  let second = "";
+  let dt: number;
+  try {
+    session.send(JSON.stringify(["a"]));
+    const t0 = Date.now();
+    try {
+      session.send(JSON.stringify(["b"]));
+    } catch (err) {
+      second = err instanceof Error ? err.message : String(err);
+    }
+    dt = Date.now() - t0;
+  } finally {
+    session.close();
+  }
+  assert(second.includes("embed_minilm failed ("), second);
+  assert(second.includes("stdout closed"), second);
+  assert(!second.includes("timed out"), second);
+  assert(dt < 5000, `second send took ${dt}ms`);
+  assert(startLines(log).length === 1, readFileSync(log, "utf8"));
+});
+
+test("embedder", "stop waits out a child that ignores SIGTERM, then SIGKILL", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-session-"));
+  const { command, log } = stubCommand(dir, "ignore-term");
+  const session = createMinilmSession({ command });
+  let pid: number;
+  let dt: number;
+  let alive = true;
+  try {
+    session.send(JSON.stringify(["a"]));
+    pid = Number(startLines(log)[0]!.split(" ")[1]);
+    const t0 = Date.now();
+    session.stop();
+    dt = Date.now() - t0;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      alive = false;
+    }
+  } finally {
+    session.close();
+  }
+  assert(dt >= 1000, `stop returned in ${dt}ms`);
+  assert(dt < 10000, `stop took ${dt}ms`);
+  assert(alive === false, `pid ${pid} still running`);
+  assert(session.cleanupError === undefined, String(session.cleanupError));
+});
+
+test("embedder", "stderr that arrives after exit stays with that child's request", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-session-"));
+  const { command } = stubCommand(dir, "late-stderr");
+  const session = createMinilmSession({ command });
+  let thrown = "";
+  try {
+    session.send(JSON.stringify(["a"]));
+  } catch (err) {
+    thrown = err instanceof Error ? err.message : String(err);
+  } finally {
+    session.close();
+  }
+  assert(thrown.includes("embed_minilm failed (7):"), thrown);
+  assert(thrown.includes("late-stderr"), thrown);
+});
+
+test("embedder", "a payload with a raw line break is refused before it is written", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-session-"));
+  const { command, log } = stubCommand(dir, "stay");
+  const session = createMinilmSession({ command });
+  const refused: string[] = [];
+  for (const payload of ['["a"]\n["b"]', '["a"]\r']) {
+    try {
+      session.send(payload);
+    } catch (err) {
+      refused.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+  session.close();
+  assert(
+    refused.length === 2 &&
+      refused.every((m) => m === "embed_minilm: payload must be one line") &&
+      startLines(log).length === 0,
+    `${JSON.stringify(refused)} starts=${startLines(log).length}`,
+  );
+});
+
+test("pins", "hash ingest and an embedBatch override do not spawn MiniLM", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-ingest-"));
+  writeFileSync(join(dir, "a.md"), "Alpha body stays short.\n");
+  const db = freshDb();
+  const { command, log } = stubCommand(dir, "stay");
+  const saved = process.env.CHAMBER_EMBEDDER;
+  process.env.CHAMBER_EMBEDDER = "hash";
+  resetMinilmProbe();
+  try {
+    ingestDirectory(db, dir, {
+      minilmSession: () => createMinilmSession({ command }),
+    });
+    ingestDirectory(db, dir, {
+      embedBatch: (texts) => embedLocalBatch(texts, "hash"),
+      minilmSession: () => createMinilmSession({ command }),
+    });
+  } finally {
+    if (saved === undefined) delete process.env.CHAMBER_EMBEDDER;
+    else process.env.CHAMBER_EMBEDDER = saved;
+    resetMinilmProbe();
+  }
+  assert(startLines(log).length === 0, startLines(log).join(","));
+});
+
+test("pins", "a batch throw stops the session and the first error is the report", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-ingest-"));
+  writeFileSync(join(dir, "a.md"), "Alpha body stays short.\n");
+  writeFileSync(join(dir, "b.md"), "Beta body stays short.\n");
+  const db = freshDb();
+  let stops = 0;
+  let closes = 0;
+  const saved = process.env.CHAMBER_EMBEDDER;
+  process.env.CHAMBER_EMBEDDER = "hash";
+  resetMinilmProbe();
+  let report: ReturnType<typeof ingestDirectory> | undefined;
+  try {
+    report = ingestDirectory(db, dir, {
+      embedBatch: () => {
+        throw new Error("batch broke");
+      },
+      minilmSession: () => ({
+        cleanupError: undefined,
+        send() {
+          throw new Error("send");
+        },
+        stop() {
+          stops += 1;
+        },
+        close() {
+          closes += 1;
+        },
+      }),
+    });
+  } finally {
+    if (saved === undefined) delete process.env.CHAMBER_EMBEDDER;
+    else process.env.CHAMBER_EMBEDDER = saved;
+    resetMinilmProbe();
+  }
+  assert(stops === 2, String(stops));
+  assert(closes === 1, String(closes));
+  assert(report?.embedFallback?.includes("batch broke"), report?.embedFallback);
+});
+
+test("pins", "close runs before truncation is read, and a cleanup failure replaces a successful return", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-ingest-"));
+  writeFileSync(join(dir, "a.md"), "Alpha body stays short.\n");
+  const db = freshDb();
+  resetMinilmProbe();
+  const line = JSON.stringify({
+    chamber_truncation: { limit: 256, passages: 2, of: 2, tokens_dropped: 5, longest: 300 },
+  });
+  const report = ingestDirectory(db, dir, {
+    embedBatch: (texts) => embedLocalBatch(texts, "hash"),
+    minilmSession: () => ({
+      cleanupError: undefined,
+      send() {
+        throw new Error("send");
+      },
+      stop() {},
+      close() {
+        noteMinilmStderr(line);
+      },
+    }),
+  });
+  assert(report.truncated?.passages === 2, JSON.stringify(report.truncated));
+  assert(report.truncated?.tokensDropped === 5, JSON.stringify(report.truncated));
+
+  let thrown = "";
+  try {
+    ingestDirectory(db, dir, {
+      embedBatch: (texts) => embedLocalBatch(texts, "hash"),
+      minilmSession: () => ({
+        cleanupError: undefined as Error | undefined,
+        send() {
+          throw new Error("send");
+        },
+        stop() {},
+        close() {
+          this.cleanupError = new Error("child still alive");
+        },
+      }),
+    });
+  } catch (err) {
+    thrown = err instanceof Error ? err.message : String(err);
+  }
+  assert(thrown === "child still alive", thrown);
+  resetMinilmProbe();
+});
+
+test("pins", "a cleanup failure becomes the cause when the body error has none", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chamber-minilm-ingest-"));
+  const file = join(dir, "not-a-directory");
+  writeFileSync(file, "x");
+  const db = freshDb();
+  const cleanup = new Error("cleanup failed");
+  let caught: unknown;
+  try {
+    ingestDirectory(db, file, {
+      minilmSession: () => ({
+        cleanupError: undefined as Error | undefined,
+        send() {
+          throw new Error("send");
+        },
+        stop() {},
+        close() {
+          this.cleanupError = cleanup;
+        },
+      }),
+    });
+  } catch (err) {
+    caught = err;
+  }
+  assert(caught instanceof Error, String(caught));
+  assert(caught instanceof Error && caught.cause === cleanup, String(caught));
+});
+
+
 reportingStarted = true;
 
 const passed = results.filter((r) => r.ok).length;

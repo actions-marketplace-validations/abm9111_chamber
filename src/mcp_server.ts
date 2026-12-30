@@ -48,13 +48,19 @@
  * see below.
  */
 
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { openChamberDb } from "./db.ts";
 import { loadConfig, applyModelEnv } from "./config.ts";
+import { mergeDeclaredFolders, parseNotesArgs } from "./declared_folders.ts";
 import { runAsk, stubDisclosure } from "./ask.ts";
 import { verifyBeliefSources } from "./pins.ts";
 import { corpusStats } from "./corpus.ts";
+import { checkClaims, formatCheck, type CheckInput } from "./check.ts";
 import { formatErrorChain } from "./error_chain.ts";
+import { readPackageVersion } from "./version.ts";
 
 // `console.error` already writes to stderr, so it is left alone and the rest
 // are aliased onto it: diagnostics still reach the host's MCP log, they just
@@ -70,8 +76,17 @@ console.log = console.error;
 console.info = console.error;
 console.debug = console.error;
 
+// A bad flag is refused before any JSON-RPC frame is written. An empty argv is
+// valid: the folders then come from the config's ingest roots alone.
+const notes = parseNotesArgs(process.argv.slice(2));
+if (!notes.ok) {
+  console.error(notes.error);
+  process.exit(1);
+}
+const declaredFolders = notes.folders;
+
 const SERVER_NAME = "chamber";
-const SERVER_VERSION = "0.1.5";
+const SERVER_VERSION = readPackageVersion();
 const DEFAULT_PROTOCOL = "2025-06-18";
 
 interface JsonRpcRequest {
@@ -90,45 +105,202 @@ interface JsonRpcRequest {
  * asked for.
  */
 let db: DatabaseSync | null = null;
-function getDb(): DatabaseSync {
+let openedDatabase = "";
+
+/**
+ * The model variables the operator set before this process started. Only
+ * these outrank config. Everything else was seeded by `applyModelEnv` from the
+ * config file and is re-seeded on every call.
+ *
+ * applyModelEnv seeds only what is unset, which is what makes env outrank
+ * config — and it also meant a config edit could never reach a server that had
+ * already run one tool call, because the first call's seeded values then read
+ * as "set". Editing the model base while a host held this process open gave
+ * ECONNREFUSED against the old address until the owner reconnected by hand
+ * (2026-09-26). Telling the operator's values from seeded ones is what lets a
+ * refresh follow the file without overriding an explicit env.
+ */
+const MODEL_ENV = ["CHAMBER_API_BASE", "CHAMBER_API_MODEL", "CHAMBER_MODEL"] as const;
+const operatorModelEnv = new Set(
+  MODEL_ENV.filter((k) => (process.env[k] ?? "").trim() !== ""),
+);
+let lastModel = "";
+
+/**
+ * Re-reads config and re-seeds the model environment. Returns null only when
+ * the config no longer parses, the tool does not need a model, and a database
+ * is already open: that call keeps working on the open database.
+ */
+function refreshConfig(needsModel: boolean): ReturnType<typeof loadConfig> | null {
+  // Re-read on every call, not once. A config file that no longer parses
+  // throws here and fails this call out loud rather than serving the old
+  // settings as if nothing had changed.
+  //
+  // Cleared before loading, not after: loadConfig itself reads these
+  // variables as env overrides, so a value seeded by the previous call would
+  // otherwise come back as if the operator had set it — which is exactly how
+  // the first version of this refresh kept serving the old base.
+  for (const k of MODEL_ENV) {
+    if (!operatorModelEnv.has(k)) delete process.env[k];
+  }
+  let config: ReturnType<typeof loadConfig>;
+  try {
+    config = loadConfig();
+  } catch (err) {
+    // A tool that never reaches the model keeps working on the database
+    // already open: re-reading config per call made chamber_corpus and
+    // chamber_verify fail on a broken file they do not need (review,
+    // 2026-09-26). chamber_ask, and any first call, still fail out loud.
+    if (!needsModel && db) {
+      console.error(`chamber mcp: config unreadable, using the open db — ${String(err)}`);
+      return null;
+    }
+    throw err;
+  }
+  // Not optional, and not cosmetic: without it `complete()` reads its default
+  // and every answer comes from the canned stub, in fluent prose, while the
+  // config file says `"mode": "openai"`. Measured on this machine — the first
+  // version of this file omitted it and `chamber_ask` returned stub text that
+  // a reader would have taken for a real refusal.
+  applyModelEnv(config);
+
+  const model =
+    `model=${process.env.CHAMBER_MODEL} base=${process.env.CHAMBER_API_BASE ?? "(unset)"}`;
+  if (model !== lastModel) {
+    console.error(`chamber mcp: ${lastModel === "" ? "" : "config changed — "}${model}`);
+    lastModel = model;
+  }
+  return config;
+}
+
+/** The pinned database for this process, opened on first use. */
+function openPinned(config: NonNullable<ReturnType<typeof refreshConfig>>): DatabaseSync {
   if (!db) {
-    const config = loadConfig();
-    // Not optional, and not cosmetic: without it `complete()` reads its
-    // default and every answer comes from the canned stub, in fluent prose,
-    // while the config file says `"mode": "openai"`. Measured on this machine
-    // — the first version of this file omitted it and `chamber_ask` returned
-    // stub text that a reader would have taken for a real refusal.
-    applyModelEnv(config);
     db = openChamberDb(config.database);
-    // Announced because this process pins these values for its whole life.
-    //
-    // applyModelEnv seeds only what is unset, which is what makes env outrank
-    // config — and it also means a config edit can never reach a server that
-    // has already run one tool call. Editing the model base while a host held
-    // this process open produced ECONNREFUSED against the *old* address, which
-    // reads as a broken config rather than a stale daemon; the CLI answered
-    // fine from the same file at the same moment. One line on stderr, which
-    // the host keeps in its MCP log, is the difference between diagnosing that
-    // in a minute and doubting the config file.
+    openedDatabase = config.database;
+    console.error(`chamber mcp: db=${config.database} — pinned for this process`);
+  } else if (config.database !== openedDatabase) {
+    // The database stays pinned: a tool call may be awaiting the model with
+    // this handle open, and swapping it underneath would split one call across
+    // two databases. Said on every call until the server is reconnected.
     console.error(
-      `chamber mcp: db=${config.database} model=${process.env.CHAMBER_MODEL} ` +
-        `base=${process.env.CHAMBER_API_BASE ?? "(unset)"} ` +
-        `— pinned for this process; reconnect the server after editing config`,
+      `chamber mcp: config now names db=${config.database}; still using ` +
+        `${openedDatabase} — reconnect the server to switch databases`,
     );
   }
   return db;
 }
 
+function getDb(needsModel = true): DatabaseSync {
+  const config = refreshConfig(needsModel);
+  return config === null ? db! : openPinned(config);
+}
+
+/**
+ * True for a source `checkClaims` can judge from disk without the index: an
+ * absolute path (after `~/`), with or without a `#pN` suffix — a path is still
+ * absolute when it names a passage. A relative path and a `vdoc_` id are
+ * resolved against the index.
+ */
+function isDiskOnlySource(raw: string): boolean {
+  const src = raw.trim();
+  const expanded = src.startsWith("~/") ? `${homedir()}${src.slice(1)}` : src;
+  return isAbsolute(expanded);
+}
+
+/** An empty, schema-complete index held in memory: no file is created for it. */
+let emptyIndex: DatabaseSync | null = null;
+
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
 }
 
+/**
+ * Sent in `initialize`. Hosts that support it (Claude Code does) put this in
+ * the agent's context, which is the only place a tool can say *when* it should
+ * be called rather than what it does.
+ */
+const INSTRUCTIONS =
+  "Chamber checks claims against the user's indexed notes (their vault). When you " +
+  "answer from those notes, call chamber_check with each factual claim and the note " +
+  "it came from (the absolute path you read) before presenting it. Report " +
+  "TERMS_ABSENT claims as not supported by that note instead of asserting them, and " +
+  "say when a note was NOT_FOUND. The check reads notes from folders " +
+  "declared with --notes or the config's ingest roots; an absolute path is the file " +
+  "on disk; a passage ref is the indexed text; `SUPPORTED` means the recognised terms " +
+  "occur in the judged text and a negated or reversed sentence built from the note's " +
+  "own words still passes. The recognised terms are every number, capitalised name, " +
+  "domain, file name and count (two to ninety-nine in words); " +
+  "lowercase names and ordinary words are not checked, nor is meaning. " +
+  "chamber_ask answers with Chamber's own " +
+  "configured model; chamber_verify reports recorded claims whose pinned passages " +
+  "changed, once the note is re-ingested; " +
+  "chamber_corpus shows what is indexed.";
+
 const TOOLS = [
+  {
+    name: "chamber_check",
+    description:
+      "Check your own claims against the user's notes before you state them. For each " +
+      "claim, give the note(s) it came from — the absolute path you read, a `file.md#p3` " +
+      "ref from chamber_ask, or a passage id. The check reads notes from folders declared " +
+      "with --notes or the config's ingest roots; an absolute path is the file on disk; a " +
+      "passage ref is the indexed text; `SUPPORTED` means the recognised terms occur in the " +
+      "judged text and a negated or reversed sentence built from the note's own words " +
+      "still passes. Verdicts: SUPPORTED, " +
+      "TERMS_ABSENT (names the missing terms), NO_TERMS (nothing specific to check), " +
+      "NOT_FOUND, NO_SOURCE. " +
+      "The check uses no model and is deterministic. Read-only unless `record` " +
+      "is true, which commits SUPPORTED claims through Chamber's gate (which may run the " +
+      "local embedder to compare against open citation debt), pinned to the passages " +
+      "that hold their terms, so chamber_verify reports them if a pinned passage changes " +
+      "once the note is re-ingested; unsupported claims are never recorded.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        claims: {
+          type: "array",
+          maxItems: 50,
+          description: "The claims to check, each with the notes it came from.",
+          items: {
+            type: "object",
+            properties: {
+              text: { type: "string", description: "One factual claim, as you would state it." },
+              sources: {
+                type: "array",
+                maxItems: 10,
+                items: { type: "string" },
+                description:
+                  "Where it came from: absolute note paths (a whole note is checked as one), " +
+                  "`file.md#pN` refs, or passage ids.",
+              },
+            },
+            required: ["text", "sources"],
+          },
+        },
+        record: {
+          type: "boolean",
+          description:
+            "Commit SUPPORTED claims as beliefs with pinned sources, for drift checks " +
+            "by chamber_verify. Default false: nothing is written.",
+        },
+      },
+      required: ["claims"],
+    },
+    // Not read-only: `record` writes beliefs and pins through the gate. Hosts
+    // that gate writes must treat the tool as writing, because it can.
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+    },
+  },
   {
     name: "chamber_ask",
     description:
-      "Ask a question of the local Chamber corpus and get an answer whose " +
-      "every claim is judged against its own citations. Each claim comes back " +
+      "Have Chamber's own configured model answer a question from the user's notes, " +
+      "with every claim judged against its own citations. To check an answer you " +
+      "wrote yourself, use chamber_check instead. Each claim comes back " +
       "ALLOWED (its cited passages verified against their stored hashes) or " +
       "UNSUPPORTED (no verified source — recorded, not load-bearing). Cited " +
       "sources are returned as file#passage references you can open. Answers " +
@@ -210,6 +382,33 @@ const TOOLS = [
   },
 ];
 
+/**
+ * `claims` as the schema describes it, or an error naming what is wrong. A
+ * malformed entry is refused rather than skipped: a check that quietly drops a
+ * claim reports on fewer claims than the caller made, and the summary line
+ * then reads as a verdict on all of them.
+ */
+function parseCheckClaims(raw: unknown): CheckInput[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error("chamber_check: `claims` must be a non-empty array of {text, sources}");
+  }
+  return raw.map((c: unknown, i: number): CheckInput => {
+    if (c === null || typeof c !== "object" || Array.isArray(c)) {
+      throw new Error(`chamber_check: claims[${i}] must be an object {text, sources}`);
+    }
+    const extra = Object.keys(c).filter((k) => k !== "text" && k !== "sources");
+    if (extra.length) throw new Error(`chamber_check: claims[${i}] has unknown key(s): ${extra.join(", ")}`);
+    const o = c as { text?: unknown; sources?: unknown };
+    if (typeof o.text !== "string" || o.text.trim() === "") {
+      throw new Error(`chamber_check: claims[${i}].text must be a non-empty string`);
+    }
+    if (!Array.isArray(o.sources) || o.sources.some((s: unknown) => typeof s !== "string")) {
+      throw new Error(`chamber_check: claims[${i}].sources must be an array of strings`);
+    }
+    return { text: o.text, sources: o.sources as string[] };
+  });
+}
+
 async function callTool(
   name: string,
   args: Record<string, unknown>,
@@ -218,6 +417,11 @@ async function callTool(
     case "chamber_ask": {
       const question = String(args.question ?? "").trim();
       if (!question) throw new Error("chamber_ask: `question` is required");
+      for (const flag of ["strict", "exact", "semantic"] as const) {
+        if (args[flag] !== undefined && typeof args[flag] !== "boolean") {
+          throw new Error(`chamber_ask: \`${flag}\` must be true or false`);
+        }
+      }
       const exact = args.exact === true;
       const semantic = args.semantic === true;
       // The CLI refuses this combination rather than silently picking one, and
@@ -262,6 +466,39 @@ async function callTool(
       return out.join("\n");
     }
 
+    case "chamber_check": {
+      const unknown = Object.keys(args).filter((k) => k !== "claims" && k !== "record");
+      if (unknown.length) throw new Error(`chamber_check: unknown argument(s): ${unknown.join(", ")}`);
+      // Only a real boolean: "true" or 1 fell through as false, and a caller
+      // who asked to record was told nothing was recorded only in the footer.
+      if (args.record !== undefined && typeof args.record !== "boolean") {
+        throw new Error("chamber_check: `record` must be true or false");
+      }
+      const claims = parseCheckClaims(args.claims);
+      const record = args.record === true;
+      // No model: this check is the part of the gate that needs none. But it
+      // does need the config, because the config's ingest roots and their
+      // excludes are declared folders: a config that no longer parses fails the
+      // check out loud (`true`), rather than falling through to the open
+      // database's row roots, which carry no excludes.
+      const config = refreshConfig(true);
+      if (config === null) throw new Error("chamber_check: config could not be loaded");
+      const folders = mergeDeclaredFolders([
+        ...declaredFolders,
+        ...config.ingest.map((i) => ({ root: i.root, exclude: [...i.exclude] })),
+      ]);
+      // The database file is opened only when something needs it: it already
+      // exists, a database is already pinned, or a source is a passage id or
+      // a relative path. Otherwise every source is an absolute path (a passage
+      // ref included) judged from disk, and opening would create a file
+      // nobody asked for.
+      const needsIndex = claims.some((c) => c.sources.some((s) => !isDiskOnlySource(s)));
+      let index: DatabaseSync;
+      if (db !== null || needsIndex || existsSync(config.database)) index = openPinned(config);
+      else index = emptyIndex ??= openChamberDb(":memory:");
+      return formatCheck(checkClaims(index, claims, { record, folders }), record);
+    }
+
     case "chamber_verify": {
       let since: string | undefined;
       if (args.since !== undefined && args.since !== null) {
@@ -277,7 +514,7 @@ async function callTool(
         }
         since = parsed.toISOString();
       }
-      const report = verifyBeliefSources(getDb(), { since });
+      const report = verifyBeliefSources(getDb(false), { since });
       const broken = report.filter((b) => b.verified === 0);
       const degraded = report.filter((b) => b.verified > 0 && b.failures.length > 0);
       // Same rendering rule as the CLI: moved is info, never drift. A pin in
@@ -346,7 +583,7 @@ async function callTool(
     }
 
     case "chamber_corpus": {
-      const s = corpusStats(getDb());
+      const s = corpusStats(getDb(false));
       if (s.passages === 0) return "corpus is empty — run `chamber ingest`";
       const out = [
         `${s.passages.toLocaleString()} passages · ${s.files.toLocaleString()} files · ` +
@@ -405,6 +642,7 @@ async function handle(msg: JsonRpcRequest): Promise<void> {
           protocolVersion: typeof asked === "string" ? asked : DEFAULT_PROTOCOL,
           capabilities: { tools: {} },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
+          instructions: INSTRUCTIONS,
         },
       });
       return;

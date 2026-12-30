@@ -42,7 +42,8 @@ export interface DebtPaymentProposal {
   debtId: string;
   claimText: string;
   hits: VectorHit[];
-  status: "proposed_paid" | "insufficient" | "paid";
+  /** `not_open`: the debt was already paid or waived when the lock was taken — nothing written. */
+  status: "proposed_paid" | "insufficient" | "paid" | "not_open";
   reason: string;
   /** Pins actually written to belief_source, in the order they were attached. */
   attached: string[];
@@ -169,127 +170,176 @@ export function proposeDebtPayment(
   //
   // Both writers now agree on what a valid pin is, because both go through
   // verifyPin and both key on the document id.
-  const attached: string[] = [];
-  const rejected: RejectedSource[] = [];
-  for (const h of hits.slice(0, 3)) {
-    if (!isCitableSourceKind(h.sourceKind)) {
-      rejected.push({ refId: h.documentId, reason: "kind_unregistered" });
-      continue;
-    }
-    const verdict = verifyPin(db, {
-      kind: h.sourceKind,
-      refId: h.documentId,
-      snapshotHash: h.snapshotHash,
-    });
-    if (!verdict.ok) {
-      rejected.push({ refId: h.documentId, reason: verdict.reason! });
-      continue;
-    }
-    // No belief to hang it on: the pin verified, but a belief_source row needs
-    // a belief_id, so record it as proposed evidence and let the human see it.
-    if (!debt.belief_id) {
-      attached.push(h.documentId);
-      continue;
-    }
-    try {
-      db.prepare(
-        `INSERT INTO belief_source (
-           id, belief_id, kind, ref_id, snapshot_hash, provenance, pays_subclaim,
-           retriever_family, pinned_ref, pinned_root
-         ) VALUES (?, ?, ?, ?, ?, 'vector', ?, ?, ?, ?)`,
-      ).run(
-        newId("src"),
-        debt.belief_id,
-        h.sourceKind,
-        h.documentId,
-        h.snapshotHash,
-        debt.id,
-        "chamber-vector",
-        // From the verdict, not from the hit: the verdict is what proves a row
-        // was actually read. A pin written here without its position is a pin
-        // that can only ever report not_found once its note shrinks — the same
-        // hole this column closes for commitBelief, and it would have been easy
-        // to close it in one path only.
-        verdict.sourceRef ?? null,
-        verdict.ingestRoot ?? null,
+  // Verify, write and settle are one transaction. verifyPin used to run
+  // before an unguarded INSERT, so a prune landing between them left the debt
+  // `proposed_paid` over a row that no longer existed and verify reported
+  // not_found (VIGIL DATA-002, forced on HEAD). The same law commitBelief
+  // states as FM-6: the check and the write it guards share one lock.
+  // Retrieval above stays outside it — it reads nothing the write depends on.
+  const own = !db.isTransaction;
+  if (own) db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = ((): DebtPaymentProposal => {
+      // Re-read under the lock. The status above was read before it, and was
+      // never checked at all: a waived debt with autoPay came back `paid` with
+      // a pin written, and re-proposing a paid debt wrote a duplicate pin
+      // (round-5 review, VIGIL). Only an open debt can be paid.
+      const now = (
+        db.prepare(`SELECT status FROM citation_debt WHERE id = ?`).get(debt.id) as
+          | { status: string }
+          | undefined
+      )?.status;
+      if (now !== "pending" && now !== "proposed_paid") {
+        return {
+          debtId: debt.id,
+          claimText: debt.claim_text,
+          hits,
+          status: "not_open",
+          reason: `debt is ${now ?? "gone"} — nothing written`,
+          attached: [],
+          rejected: [],
+        };
+      }
+      const alreadyPinned = db.prepare(
+        `SELECT 1 AS x FROM belief_source WHERE belief_id = ? AND ref_id = ? AND snapshot_hash = ?`,
       );
-      attached.push(h.documentId);
-    } catch (err) {
-      // Duplicate or FK. Reported rather than swallowed: a pin that verified
-      // and still did not land is exactly the state that made this bug
-      // invisible for as long as it was.
-      rejected.push({ refId: h.documentId, reason: `not_written: ${String(err)}` });
-    }
+      const attached: string[] = [];
+      const rejected: RejectedSource[] = [];
+      for (const h of hits.slice(0, 3)) {
+        if (!isCitableSourceKind(h.sourceKind)) {
+          rejected.push({ refId: h.documentId, reason: "kind_unregistered" });
+          continue;
+        }
+        const verdict = verifyPin(db, {
+          kind: h.sourceKind,
+          refId: h.documentId,
+          snapshotHash: h.snapshotHash,
+        });
+        if (!verdict.ok) {
+          rejected.push({ refId: h.documentId, reason: verdict.reason! });
+          continue;
+        }
+        // No belief to hang it on: the pin verified, but a belief_source row needs
+        // a belief_id, so record it as proposed evidence and let the human see it.
+        if (!debt.belief_id) {
+          attached.push(h.documentId);
+          continue;
+        }
+        // Already pinned by an earlier proposal: there is no uniqueness on
+        // belief_source, so re-proposing wrote the same pin twice.
+        if (alreadyPinned.get(debt.belief_id, h.documentId, h.snapshotHash)) {
+          attached.push(h.documentId);
+          continue;
+        }
+        try {
+          db.prepare(
+            `INSERT INTO belief_source (
+               id, belief_id, kind, ref_id, snapshot_hash, provenance, pays_subclaim,
+               retriever_family, pinned_ref, pinned_root
+             ) VALUES (?, ?, ?, ?, ?, 'vector', ?, ?, ?, ?)`,
+          ).run(
+            newId("src"),
+            debt.belief_id,
+            h.sourceKind,
+            h.documentId,
+            h.snapshotHash,
+            debt.id,
+            "chamber-vector",
+            // From the verdict, not from the hit: the verdict is what proves a row
+            // was actually read. A pin written here without its position is a pin
+            // that can only ever report not_found once its note shrinks — the same
+            // hole this column closes for commitBelief, and it would have been easy
+            // to close it in one path only.
+            verdict.sourceRef ?? null,
+            verdict.ingestRoot ?? null,
+          );
+          attached.push(h.documentId);
+        } catch (err) {
+          // Duplicate or FK. Reported rather than swallowed: a pin that verified
+          // and still did not land is exactly the state that made this bug
+          // invisible for as long as it was.
+          rejected.push({ refId: h.documentId, reason: `not_written: ${String(err)}` });
+        }
+      }
+
+      const auto =
+        opts.autoPay === true || process.env.CHAMBER_AUTO_PAY_DEBT === "1";
+      // Score `strong` against the best *verified/attached* hit, never a rejected one,
+      // and require a belief_id so a real `belief_source` pin row was actually written.
+      const attachedSet = new Set(attached);
+      const bestAttached = hits.find((h) => attachedSet.has(h.documentId));
+      const strong = bestAttached !== undefined && bestAttached.score >= 0.35;
+
+      // Auto-pay closes a debt without a human ever looking, so it must be backed
+      // by a persisted belief_source pin row — never merely a similarity score or
+      // an orphan debt with belief_id IS NULL.
+      if (auto && strong && debt.belief_id && attached.length > 0) {
+        db.prepare(
+          `UPDATE citation_debt
+           SET status = 'paid', paid_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+           WHERE id = ? AND status IN ('pending', 'proposed_paid')`,
+        ).run(debt.id);
+        db.prepare(
+          `INSERT INTO gate_event (id, gate, action, subject_kind, subject_id, detail_json)
+           VALUES (?, 'debt', 'passed', 'debt', ?, ?)`,
+        ).run(
+          newId("ge"),
+          debt.id,
+          JSON.stringify({
+            mode: "auto_pay",
+            score: bestAttached.score,
+            doc: bestAttached.documentId,
+            pins: attached,
+          }),
+        );
+        return {
+          debtId: debt.id,
+          claimText: debt.claim_text,
+          hits,
+          status: "paid",
+          reason: `auto-paid via ${bestAttached.title ?? bestAttached.documentId} score=${bestAttached.score.toFixed(3)}`,
+          attached,
+          rejected,
+        };
+      }
+
+      db.prepare(
+        `UPDATE citation_debt SET status = 'proposed_paid' WHERE id = ? AND status = 'pending'`,
+      ).run(debt.id);
+      db.prepare(
+        `INSERT INTO gate_event (id, gate, action, subject_kind, subject_id, detail_json)
+         VALUES (?, 'debt', 'escalated', 'debt', ?, ?)`,
+      ).run(
+        newId("ge"),
+        debt.id,
+        JSON.stringify({
+          mode: "proposed",
+          score: best.score,
+          doc: best.documentId,
+          pins: attached,
+          rejected,
+        }),
+      );
+
+      return {
+        debtId: debt.id,
+        claimText: debt.claim_text,
+        hits,
+        status: "proposed_paid",
+        reason:
+          `proposed ${hits.length} source(s), ${attached.length} pinned` +
+          `${rejected.length ? `, ${rejected.length} unpinnable` : ""}; ` +
+          `best=${best.score.toFixed(3)} — human/epistemology to confirm paid`,
+        attached,
+        rejected,
+      };
+    })();
+    if (own) db.exec("COMMIT");
+    return result;
+  } catch (err) {
+    if (own) db.exec("ROLLBACK");
+    throw err;
   }
-
-  const auto =
-    opts.autoPay === true || process.env.CHAMBER_AUTO_PAY_DEBT === "1";
-  const strong = best.score >= 0.35;
-
-  // Auto-pay closes a debt without a human ever looking, so it must be backed
-  // by a pin that verified — not merely by a similarity score. Retrieval
-  // proximity is not warrant (see the module header); a debt marked `paid` with
-  // zero stored evidence is the gate lying about itself.
-  if (auto && strong && attached.length > 0) {
-    db.prepare(
-      `UPDATE citation_debt
-       SET status = 'paid', paid_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-       WHERE id = ?`,
-    ).run(debt.id);
-    db.prepare(
-      `INSERT INTO gate_event (id, gate, action, subject_kind, subject_id, detail_json)
-       VALUES (?, 'debt', 'passed', 'debt', ?, ?)`,
-    ).run(
-      newId("ge"),
-      debt.id,
-      JSON.stringify({
-        mode: "auto_pay",
-        score: best.score,
-        doc: best.documentId,
-        pins: attached,
-      }),
-    );
-    return {
-      debtId: debt.id,
-      claimText: debt.claim_text,
-      hits,
-      status: "paid",
-      reason: `auto-paid via ${best.title ?? best.documentId} score=${best.score.toFixed(3)}`,
-      attached,
-      rejected,
-    };
-  }
-
-  db.prepare(
-    `UPDATE citation_debt SET status = 'proposed_paid' WHERE id = ? AND status = 'pending'`,
-  ).run(debt.id);
-  db.prepare(
-    `INSERT INTO gate_event (id, gate, action, subject_kind, subject_id, detail_json)
-     VALUES (?, 'debt', 'escalated', 'debt', ?, ?)`,
-  ).run(
-    newId("ge"),
-    debt.id,
-    JSON.stringify({
-      mode: "proposed",
-      score: best.score,
-      doc: best.documentId,
-      pins: attached,
-      rejected,
-    }),
-  );
-
-  return {
-    debtId: debt.id,
-    claimText: debt.claim_text,
-    hits,
-    status: "proposed_paid",
-    reason:
-      `proposed ${hits.length} source(s), ${attached.length} pinned` +
-      `${rejected.length ? `, ${rejected.length} unpinnable` : ""}; ` +
-      `best=${best.score.toFixed(3)} — human/epistemology to confirm paid`,
-    attached,
-    rejected,
-  };
 }
 
 /** Human/epistemology confirms payment. */
@@ -316,26 +366,43 @@ export function waiveDebt(
   if (!reason.trim()) {
     throw new Error("waiving a debt requires a reason — it is the whole record");
   }
-  const r = db
-    .prepare(
-      `UPDATE citation_debt
-       SET status = 'waived',
-           waived_by = ?,
-           paid_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-       WHERE id = ? AND status IN ('pending','proposed_paid')`,
-    )
-    .run(by, debtId);
-  if (Number(r.changes ?? 0) < 1) return false;
+  const ownTx = !db.isTransaction;
+  if (ownTx) db.exec("BEGIN IMMEDIATE");
+  try {
+    const r = db
+      .prepare(
+        `UPDATE citation_debt
+         SET status = 'waived',
+             waived_by = ?,
+             paid_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE id = ? AND status IN ('pending','proposed_paid')`,
+      )
+      .run(by, debtId);
+    if (Number(r.changes ?? 0) < 1) {
+      if (ownTx) db.exec("ROLLBACK");
+      return false;
+    }
 
-  appendAudit(db, {
-    category: "gate",
-    action: "debt:waived",
-    actor: by,
-    subjectKind: "debt",
-    subjectId: debtId,
-    detail: { reason, waived_by: by },
-  });
-  return true;
+    appendAudit(db, {
+      category: "gate",
+      action: "debt:waived",
+      actor: by,
+      subjectKind: "debt",
+      subjectId: debtId,
+      detail: { reason, waived_by: by },
+    });
+    if (ownTx) db.exec("COMMIT");
+    return true;
+  } catch (err) {
+    if (ownTx) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* ignore */
+      }
+    }
+    throw err;
+  }
 }
 
 export function confirmDebtPaid(
@@ -360,11 +427,18 @@ export function confirmDebtPaid(
   return true;
 }
 
-/** Propose payment for all open pending debts. */
+/** Propose payment for all open pending debts (filters in SQL before LIMIT). */
 export function proposeAllDebtPayments(
   db: DatabaseSync,
   opts?: Parameters<typeof proposeDebtPayment>[2],
 ): DebtPaymentProposal[] {
-  const open = listOpenDebts(db, 50).filter((d) => d.status === "pending");
-  return open.map((d) => proposeDebtPayment(db, d.id, opts));
+  const pending = db
+    .prepare(
+      `SELECT id FROM citation_debt
+       WHERE status = 'pending'
+       ORDER BY created_at ASC
+       LIMIT 50`,
+    )
+    .all() as { id: string }[];
+  return pending.map((d) => proposeDebtPayment(db, d.id, opts));
 }

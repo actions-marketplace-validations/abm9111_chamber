@@ -12,8 +12,11 @@
 import type { DatabaseSync } from "node:sqlite";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { sha256 } from "./hash.ts";
 import { passagePathOf } from "./chunk.ts";
+import { excludeMatcher } from "./ingest.ts";
+import { vaultPageHash } from "./vault_page_hash.ts";
+export { vaultPageHash };
+import { appendAuditInTx } from "./audit.ts";
 
 export type PinFailure = "not_found" | "hash_mismatch" | "kind_unregistered";
 
@@ -136,50 +139,6 @@ export type CitableSourceKind = (typeof CITABLE_SOURCE_KINDS)[number];
 
 export function isCitableSourceKind(kind: string): kind is CitableSourceKind {
   return (CITABLE_SOURCE_KINDS as readonly string[]).includes(kind);
-}
-
-/**
- * Recompute a vault_page pin from the stored row.
- * Must stay byte-identical to the snapshot formula in upsertDocument
- * (src/vector.ts) — a pin minted there is only checkable if the framing is
- * reproduced exactly here. The round-trip tests in the `pins` suite mint via
- * upsertDocument and verify here, so drift between the two fails the suite.
- *
- * The framing is JSON.stringify of a fixed 3-element array, NOT
- * [...].join("\n"): joining is not injective across its own separator, so
- * {title:"X", body:"Y\nZ"} and {title:"X\nY", body:"Z"} hashed identically.
- * That let a pin verify against a document it was not computed from, and made
- * an edit moving a newline from the end of a title to the start of a body
- * undetectable drift. JSON escapes separators inside each field, so the array
- * framing itself is unambiguous about where one field ends and the next
- * begins.
- *
- * That is a claim about the separators, not about the whole formula, and it
- * does not by itself make this function injective: title and source_ref are
- * nullable columns, and `row.title ?? ""` — coalescing NULL to "" *before*
- * building the array — collapsed exactly the distinction JSON.stringify was
- * introduced to preserve, because the coalescing ran before the array existed
- * rather than inside it. `JSON.stringify([null, body, ref])` and
- * `JSON.stringify(["", body, ref])` are different strings; `?? ""` made sure
- * the formula never produced the first one, so a title or source_ref that
- * flipped between SQL NULL and "" between ingests hashed identically — the
- * same undetectable-drift failure the array framing above exists to close,
- * reopened one line later. The values below are therefore passed through,
- * not defaulted: NULL stays `null` and "" stays `""`. The one default that
- * remains, `?? null`, is not a coalesce-to-placeholder — it normalizes
- * `undefined` to `null`, because inside a JSON array a bare `undefined`
- * element also serializes to `null`, and leaving that implicit would make the
- * formula correct only by the accident that SQLite always yields `null` and
- * never `undefined` for these columns.
- */
-function vaultPageHash(row: {
-  title: string | null;
-  body: string;
-  source_ref: string | null;
-}): string {
-  return sha256(
-    JSON.stringify([row.title ?? null, row.body, row.source_ref ?? null]),
-  );
 }
 
 export interface VerifyPinOptions {
@@ -753,6 +712,7 @@ export function findGonePinnedFiles(
     .all() as { ref: string | null; meta: string | null }[];
 
   const byFile = new Map<string, number>();
+  const rootOf = new Map<string, string>();
   for (const r of rows) {
     if (!r.ref || !r.meta) continue;
     let root: unknown;
@@ -764,10 +724,26 @@ export function findGonePinnedFiles(
     if (typeof root !== "string" || root === "") continue;
     const file = join(root, passagePathOf(r.ref));
     byFile.set(file, (byFile.get(file) ?? 0) + 1);
+    rootOf.set(file, root);
+  }
+
+  // Same root-reachability guard as findGoneDocuments: an unmounted volume or
+  // missing root is unreachable, not "every pinned file was deleted".
+  const rootUsable = new Map<string, boolean>();
+  for (const root of new Set(rootOf.values())) {
+    let ok: boolean;
+    try {
+      ok = statSync(root).isDirectory();
+    } catch {
+      ok = false;
+    }
+    rootUsable.set(root, ok);
   }
 
   const gone: { file: string; passages: number }[] = [];
   for (const [file, passages] of byFile) {
+    const root = rootOf.get(file)!;
+    if (!rootUsable.get(root)) continue;
     if (!existsSync(file)) gone.push({ file, passages });
   }
   return gone.sort((a, b) => b.passages - a.passages);
@@ -904,27 +880,42 @@ export function pruneGoneDocuments(db: DatabaseSync): {
   passages: number;
   pinnedSkipped: number;
 } {
-  const gone = findGoneDocuments(db);
-  if (gone.length === 0) return { files: 0, passages: 0, pinnedSkipped: 0 };
+  return pruneDocuments(
+    db,
+    documentIdsOfFiles(db, new Set(findGoneDocuments(db).map((g) => g.file))),
+  );
+}
 
-  const goneSet = new Set(gone.map((g) => g.file));
+/**
+ * Every document whose file an ingest root's `exclude` list now covers.
+ *
+ * The counterpart to `findGoneDocuments` for a file that is still on disk:
+ * an exclude added after a root was ingested stops the walk from reaching it,
+ * and nothing else ever removed what the walk had already written. Matching
+ * is `excludeMatcher`'s, which is the walk's own, and it is keyed on the
+ * stored `ingestRoot` — a document ingested through a different root, or by a
+ * bare path, is outside every configured root and never matches.
+ */
+export function findExcludedDocuments(
+  db: DatabaseSync,
+  roots: readonly { root: string; exclude: readonly string[] }[],
+): { file: string; passages: number; ids: string[] }[] {
+  const matchers = new Map<string, (rel: string) => boolean>();
+  for (const r of roots) {
+    if (r.exclude.length === 0) continue;
+    const m = excludeMatcher(r.root, r.exclude);
+    matchers.set(m.root, m.matches);
+  }
+  if (matchers.size === 0) return [];
+
   const rows = db
     .prepare(
-      `SELECT d.id AS id, d.source_ref AS ref, d.metadata_json AS meta,
-              EXISTS (SELECT 1 FROM belief_source s WHERE s.ref_id = d.id) AS pinned
-         FROM vector_document d
-        WHERE d.source_ref IS NOT NULL AND d.metadata_json IS NOT NULL`,
+      `SELECT id, source_ref AS ref, metadata_json AS meta
+         FROM vector_document
+        WHERE source_ref IS NOT NULL AND metadata_json IS NOT NULL`,
     )
-    .all() as {
-    id: string;
-    ref: string | null;
-    meta: string | null;
-    pinned: number;
-  }[];
-
-  const doomed: string[] = [];
-  let pinnedSkipped = 0;
-  const files = new Set<string>();
+    .all() as { id: string; ref: string | null; meta: string | null }[];
+  const byFile = new Map<string, string[]>();
   for (const r of rows) {
     if (!r.ref || !r.meta) continue;
     let root: unknown;
@@ -934,29 +925,197 @@ export function pruneGoneDocuments(db: DatabaseSync): {
       continue;
     }
     if (typeof root !== "string" || root === "") continue;
-    const file = join(root, passagePathOf(r.ref));
-    if (!goneSet.has(file)) continue;
-    if (r.pinned) {
-      pinnedSkipped++;
-      continue;
-    }
-    doomed.push(r.id);
-    files.add(file);
+    const matches = matchers.get(root);
+    if (!matches) continue;
+    const rel = passagePathOf(r.ref);
+    if (!matches(rel)) continue;
+    const file = join(root, rel);
+    byFile.set(file, [...(byFile.get(file) ?? []), r.id]);
   }
+  // Ids, not files: a file path also names rows a bare `ingest <subdir>`
+  // wrote under another root, and deleting by path took those too — the dry
+  // run said 1 passage and --confirm deleted 2 (review, 2026-09-26).
+  return [...byFile]
+    .map(([file, ids]) => ({ file, passages: ids.length, ids }))
+    .sort((a, b) => b.passages - a.passages);
+}
 
-  // One transaction: a partial prune leaves a corpus that is neither the state
-  // the operator saw in the dry run nor the one they asked for.
-  let passages = 0;
+/**
+ * Clear the stored position of every pin that points into an excluded file.
+ *
+ * prune clears it for pins of rows it deletes, but a pin can outlive its row:
+ * a re-ingest that finds a note shorter sweeps the tail rows and leaves their
+ * pins behind, still naming "private/passport.md#p1" (VIGIL EGRESS-002). The
+ * pin keeps its id and hash — verify still reports it not_found — but not the
+ * name of a file the operator excluded. Returns how many pins were cleared.
+ */
+export function forgetExcludedPinPaths(
+  db: DatabaseSync,
+  roots: readonly { root: string; exclude: readonly string[] }[],
+): number {
+  const matchers = new Map<string, (rel: string) => boolean>();
+  for (const r of roots) {
+    if (r.exclude.length === 0) continue;
+    const m = excludeMatcher(r.root, r.exclude);
+    matchers.set(m.root, m.matches);
+  }
+  if (matchers.size === 0) return 0;
+  const pins = db
+    .prepare(
+      `SELECT id, pinned_ref AS ref, pinned_root AS root FROM belief_source
+        WHERE pinned_ref IS NOT NULL AND pinned_root IS NOT NULL`,
+    )
+    .all() as { id: string; ref: string; root: string }[];
+  const clear = db.prepare(
+    `UPDATE belief_source SET pinned_ref = NULL, pinned_root = NULL WHERE id = ?`,
+  );
+  let n = 0;
   db.exec("BEGIN IMMEDIATE");
   try {
-    const del = db.prepare(`DELETE FROM vector_document WHERE id = ?`);
-    for (const id of doomed) passages += Number(del.run(id).changes ?? 0);
+    for (const p of pins) {
+      const matches = matchers.get(p.root);
+      if (matches && matches(passagePathOf(p.ref))) {
+        n += Number(clear.run(p.id).changes ?? 0);
+      }
+    }
     db.exec("COMMIT");
   } catch (err) {
     db.exec("ROLLBACK");
     throw err;
   }
-  return { files: files.size, passages, pinnedSkipped };
+  return n;
+}
+
+/** Ids of every corpus row whose file (ingestRoot + path) is in `files`. */
+export function documentIdsOfFiles(
+  db: DatabaseSync,
+  files: ReadonlySet<string>,
+): Set<string> {
+  const ids = new Set<string>();
+  if (files.size === 0) return ids;
+  const rows = db
+    .prepare(
+      `SELECT id, source_ref AS ref, metadata_json AS meta
+         FROM vector_document
+        WHERE source_ref IS NOT NULL AND metadata_json IS NOT NULL`,
+    )
+    .all() as { id: string; ref: string | null; meta: string | null }[];
+  for (const r of rows) {
+    if (!r.ref || !r.meta) continue;
+    let root: unknown;
+    try {
+      root = (JSON.parse(r.meta) as { ingestRoot?: unknown }).ingestRoot;
+    } catch {
+      continue;
+    }
+    if (typeof root !== "string" || root === "") continue;
+    if (files.has(join(root, passagePathOf(r.ref)))) ids.add(r.id);
+  }
+  return ids;
+}
+
+/** How many of `ids` a belief cites — the rows pruneDocuments will keep. */
+export function countPinned(db: DatabaseSync, ids: Iterable<string>): number {
+  const q = db.prepare(`SELECT EXISTS (SELECT 1 FROM belief_source WHERE ref_id = ?) AS p`);
+  let n = 0;
+  for (const id of ids) if ((q.get(id) as { p: number }).p) n++;
+  return n;
+}
+
+/**
+ * Delete exactly these corpus rows — except any a belief still cites. The one
+ * deletion path behind both gone and excluded files, so the pin exception
+ * cannot hold for one and be forgotten for the other, and what is deleted is
+ * the set the caller listed rather than whatever a path happens to match.
+ */
+export function pruneDocuments(
+  db: DatabaseSync,
+  ids: ReadonlySet<string>,
+  opts: {
+    /**
+     * Ids to delete even though a belief cites them. The CLI passes the
+     * excluded rows: an exclude is usually a privacy act, and a kept cited
+     * passage went on answering retrieval (owner decision, 2026-09-26). Gone
+     * files are never passed here — their stored body is the last copy of the
+     * evidence. Each deletion names its citing beliefs in the audit chain, in
+     * the same transaction, and verify then reports those pins not_found.
+     */
+    deletePinned?: ReadonlySet<string>;
+  } = {},
+): { files: number; passages: number; pinnedSkipped: number; pinnedDeleted: number } {
+  if (ids.size === 0) return { files: 0, passages: 0, pinnedSkipped: 0, pinnedDeleted: 0 };
+  // The pin check is part of the DELETE, inside BEGIN IMMEDIATE. Reading it
+  // before the lock — as the first version did — let a belief committed in
+  // between (the MCP server runs alongside) lose the row it cites: a
+  // precondition checked outside the write it guards (VIGIL DATA-001).
+  const info = db.prepare(`SELECT source_ref AS ref, metadata_json AS meta FROM vector_document WHERE id = ?`);
+  const delUnpinned = db.prepare(
+    `DELETE FROM vector_document
+      WHERE id = ? AND NOT EXISTS (SELECT 1 FROM belief_source s WHERE s.ref_id = ?)`,
+  );
+  const delAny = db.prepare(`DELETE FROM vector_document WHERE id = ?`);
+  const citers = db.prepare(`SELECT DISTINCT belief_id AS b FROM belief_source WHERE ref_id = ?`);
+  const forgetPath = db.prepare(
+    `UPDATE belief_source SET pinned_ref = NULL, pinned_root = NULL WHERE ref_id = ?`,
+  );
+  const exists = db.prepare(`SELECT 1 AS x FROM vector_document WHERE id = ?`);
+  let passages = 0;
+  let pinnedSkipped = 0;
+  let pinnedDeleted = 0;
+  const files = new Set<string>();
+  // One transaction: a partial prune leaves a corpus that is neither the state
+  // the operator saw in the dry run nor the one they asked for.
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    for (const id of ids) {
+      const r = info.get(id) as { ref: string | null; meta: string | null } | undefined;
+      if (!r) continue; // already gone
+      if (Number(delUnpinned.run(id, id).changes ?? 0) === 0) {
+        if (!exists.get(id)) continue;
+        if (!opts.deletePinned?.has(id)) {
+          pinnedSkipped++;
+          continue;
+        }
+        const beliefs = (citers.all(id) as { b: string }[]).map((x) => x.b);
+        delAny.run(id);
+        // The citing pins keep their id and hash — verify must still say what
+        // was cited and that it is gone — but not the excluded file's name:
+        // pinned_ref / pinned_root held "private/passport.md#p0" after the
+        // row itself was deleted (round-6 review).
+        forgetPath.run(id);
+        // `audit_event.action` is free text (CLAUDE.md: gate_event's CHECK
+        // vocabulary would reject a new verb and park the whole prune).
+        appendAuditInTx(db, {
+          category: "ledger",
+          action: "evidence_pruned",
+          actor: "operator",
+          subjectKind: "vector_document",
+          subjectId: id,
+          // No path: the chain is permanent and hash-linked, and an exclude
+          // is usually a privacy act — writing the excluded file's name into
+          // it would keep what the prune was asked to remove (VIGIL
+          // EGRESS-001). The opaque id and the citing beliefs are enough to
+          // explain a not_found later.
+          detail: { reason: "excluded", documentId: id, beliefIds: beliefs },
+        });
+        pinnedDeleted++;
+      }
+      passages++;
+      let root = "";
+      try {
+        const v = (JSON.parse(r.meta ?? "{}") as { ingestRoot?: unknown }).ingestRoot;
+        if (typeof v === "string") root = v;
+      } catch {
+        // counted under its id below
+      }
+      files.add(r.ref ? join(root, passagePathOf(r.ref)) : id);
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return { files: files.size, passages, pinnedSkipped, pinnedDeleted };
 }
 
 export function countUnsourcedBeliefs(

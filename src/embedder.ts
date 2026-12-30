@@ -10,20 +10,81 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { jsonForTerminal } from "./terminal_text.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
 const SCRIPT = join(ROOT, "scripts/embed_minilm.py");
-const MODEL = join(ROOT, "models/minilm/model_quantized.onnx");
+
+function minilmModelPath(): string {
+  const dir = process.env.CHAMBER_MINILM_DIR || join(ROOT, "models/minilm");
+  return join(dir, "model_quantized.onnx");
+}
 
 export const MINILM_MODEL = "minilm-l6-v2-q";
 export const MINILM_DIMS = 384;
 export const HASH_MODEL = "local-hash-v1";
 export const HASH_DIMS = 256;
 export const OLLAMA_MODEL_DEFAULT = "nomic-embed-text";
+
+/**
+ * The exit code `scripts/embed_minilm.py` uses when it refuses the model files:
+ * a hash that is not the one VERSION records, or a file it cannot read or that
+ * is not a regular file.
+ */
+export const MINILM_WEIGHTS_REFUSED_EXIT = 3;
+
+/**
+ * The MiniLM model files are on disk, or may be, and were refused
+ * (`scripts/embed_minilm.py` exit 3): they fail their hash check, or the script
+ * could not read them, or one is not a regular file. That is not a machine
+ * without an embedder, which is entitled to hash vectors and a warning: it is
+ * files that changed or went unreadable, and writing `local-hash-v1` vectors in
+ * their place is the silent downgrade this module exists to prevent. So this
+ * error is never turned into a fallback, in `auto` mode or any other. It is
+ * keyed on the exit code alone; the detail is the script's own line, which says
+ * which of these it was.
+ */
+export class MinilmIntegrityError extends Error {
+  /**
+   * `remembered`: the availability probe holds this error and asks the script
+   * again when the weights, the tokenizer or VERSION change. Only the holder can
+   * say so; an embed that throws it has nothing cached and says nothing of the kind.
+   */
+  constructor(detail: string, remembered: boolean = false) {
+    super(
+      `embed_minilm failed (${MINILM_WEIGHTS_REFUSED_EXIT}): ${detail}. The MiniLM model files were refused or ` +
+        `could not be read, and Chamber will not write hash vectors in their place. The detail before this says ` +
+        `which. If a hash differs from what models/minilm/VERSION records, put back the model_quantized.onnx ` +
+        `and tokenizer.json that it records. If a file could not be read or is not a regular file, fix its ` +
+        `permissions or what it is. ` +
+        `To embed with something else on purpose, set CHAMBER_EMBEDDER=hash or ollama.` +
+        (remembered
+          ? ` A running process remembers this refusal only until the weights, the tokenizer or VERSION change, and then asks again.`
+          : ``),
+    );
+    this.name = "MinilmIntegrityError";
+  }
+}
+
+/**
+ * The refusal is one stderr line with two absolute paths in it, and the part
+ * that matters most, the hash VERSION records, is last. Cutting it at 300 or
+ * 400 characters removed that hash for the path the 08:30 job uses. The cap
+ * only bounds a runaway stderr.
+ *
+ * It is the child's stderr and goes into an Error message that ends on a
+ * terminal, so it is returned as a JSON string (see jsonForTerminal): quoted,
+ * with every control character written as an escape.
+ */
+const REFUSAL_DETAIL_MAX = 2000;
+
+export function refusalDetail(stderr: string | null | undefined): string {
+  return jsonForTerminal((stderr ?? "").trim().slice(0, REFUSAL_DETAIL_MAX));
+}
 
 /** Fallback hash embedder (no Python). Kept here to avoid cycle with vector.ts */
 function hashEmbed(text: string, dims = HASH_DIMS): Float32Array {
@@ -59,7 +120,41 @@ let resolvedKind: EmbedderKind | null = null;
  * process — so a server that re-reads config, or anything that sets the var
  * later, would be told about an interpreter it is no longer using.
  */
-const minilmProbe = new Map<string, { ok: boolean; err?: unknown }>();
+const minilmProbe = new Map<string, { ok: boolean; err?: unknown; sig?: string }>();
+
+function fileSignature(path: string): string {
+  try {
+    const s = statSync(path, { bigint: true });
+    return `${s.size}:${s.mtimeNs}:${s.ctimeNs}:${s.ino}`;
+  } catch (e) {
+    return `absent:${(e as NodeJS.ErrnoException).code ?? "?"}`;
+  }
+}
+
+/**
+ * What a remembered weights refusal was about: the directory the weights and
+ * tokenizer come from (CHAMBER_MINILM_DIR, as scripts/embed_minilm.py reads it)
+ * and the size, mtime, ctime and inode of the weights, the tokenizer and the
+ * package's VERSION, or why one of them cannot be looked at.
+ *
+ * A stat, not a re-hash. Three stats cost about 6 microseconds, measured over
+ * 20,000 calls on a warm cache; reading and hashing the 23 MB weights costs
+ * about 12 milliseconds, and this is read on every call while a refusal is
+ * cached. It is also the safer of the two: it decides only whether to ask the
+ * script again, and the script hashes on every start. A change it fails to notice
+ * keeps a refusal too long; it can never let a bad file through.
+ */
+export function weightsSignature(
+  modelDir: string = process.env.CHAMBER_MINILM_DIR || join(ROOT, "models/minilm"),
+  versionPath: string = join(ROOT, "models/minilm/VERSION"),
+): string {
+  return [
+    modelDir,
+    fileSignature(join(modelDir, "model_quantized.onnx")),
+    fileSignature(join(modelDir, "tokenizer.json")),
+    fileSignature(versionPath),
+  ].join("|");
+}
 
 /**
  * Whether MiniLM can actually produce a vector here.
@@ -95,16 +190,39 @@ const minilmProbe = new Map<string, { ok: boolean; err?: unknown }>();
  * the interpreter cannot run them must throw, because that is a broken
  * machine masquerading as a working one.
  */
+function pathPresentOrUnreadable(p: string): boolean {
+  try {
+    statSync(p);
+    return true;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    // Only ENOENT/ENOTDIR means "no model installed". EACCES, ELOOP, etc. must
+    // still invoke embed_minilm.py so it exits 3 and raises MinilmIntegrityError.
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  }
+}
+
 export function minilmInstalled(): boolean {
-  return existsSync(SCRIPT) && existsSync(MODEL);
+  return pathPresentOrUnreadable(SCRIPT) && pathPresentOrUnreadable(minilmModelPath());
 }
 
 export function minilmAvailable(): boolean {
   if (!minilmInstalled()) return false;
   const bin = pythonBin();
   const cached = minilmProbe.get(bin);
-  if (cached !== undefined) return cached.ok;
+  if (cached !== undefined) {
+    if (!(cached.err instanceof MinilmIntegrityError)) return cached.ok;
+    // A refusal is remembered only while the files it was about are the ones on
+    // disk. Weights put back, a tokenizer replaced or a VERSION updated under a
+    // running process is a new question, and answering it with the old refusal
+    // would keep a repaired install out of service until a restart.
+    if (cached.sig === weightsSignature()) throw cached.err;
+    minilmProbe.delete(bin);
+  }
 
+  // Taken before the probe runs: a file that changes while it runs is then seen
+  // as changed the next time, and not remembered as the one that was probed.
+  const sig = weightsSignature();
   let ok = false;
   let err: unknown;
   try {
@@ -117,9 +235,11 @@ export function minilmAvailable(): boolean {
       timeout: 120_000,
     });
     if (r.error) err = r.error;
+    else if (r.status === MINILM_WEIGHTS_REFUSED_EXIT)
+      err = new MinilmIntegrityError(refusalDetail(r.stderr), true);
     else if (r.status !== 0)
       err = new Error(
-        `probe exited ${r.status}: ${(r.stderr || "").trim().slice(0, 300)}`,
+        `probe exited ${r.status}: ${jsonForTerminal((r.stderr || "").trim().slice(0, 300))}`,
       );
     else {
       const line = (r.stdout || "").trim().split("\n").filter(Boolean).pop();
@@ -135,12 +255,16 @@ export function minilmAvailable(): boolean {
     // crash: callers degrade or throw on their own terms below.
     err = e;
   }
-  minilmProbe.set(bin, { ok, err });
+  minilmProbe.set(bin, { ok, err, sig });
   // The model is installed and will not run. Before this probe existed that
   // situation announced itself by accident: availability said yes, the embed
   // threw, and the catch in `embedLocal` warned. Answering honestly up front
   // removed that accident, so the warning has to be raised deliberately here
   // or the downgrade goes back to being silent — the whole defect.
+  // Refused weights are an answer, not an absence. Every caller that asks
+  // whether MiniLM is available, `defaultEmbedderKind` included, gets the
+  // refusal instead of a `false` that sends it on to hash vectors.
+  if (err instanceof MinilmIntegrityError) throw err;
   if (!ok) warnMinilmFallback(err);
   return ok;
 }
@@ -186,38 +310,70 @@ export function embedOllama(
   const base = (
     process.env.CHAMBER_OLLAMA_URL ?? "http://127.0.0.1:11434"
   ).replace(/\/$/, "");
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(`${base}/api/embeddings`);
+  } catch {
+    throw new Error(`ollama embed: invalid CHAMBER_OLLAMA_URL (${jsonForTerminal(base)})`);
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new Error(`ollama embed: unsupported scheme ${parsedUrl.protocol}`);
+  }
   const r = spawnSync(
     "curl",
     [
+      "-q",
       "-s",
       "-m",
       "30",
       "-X",
       "POST",
-      `${base}/api/embeddings`,
+      parsedUrl.toString(),
       "-H",
       "Content-Type: application/json",
-      "-d",
-      JSON.stringify({ model, prompt: text }),
+      "--data-binary",
+      "@-",
     ],
-    { encoding: "utf-8", maxBuffer: 16 * 1024 * 1024 },
+    {
+      encoding: "utf-8",
+      input: JSON.stringify({ model, prompt: text }),
+      maxBuffer: 16 * 1024 * 1024,
+    },
   );
-  if (r.status !== 0) {
-    throw new Error(`ollama embed failed: ${(r.stderr || r.stdout || "").slice(0, 300)}`);
+  if (r.error || r.status !== 0) {
+    throw new Error(
+      `ollama embed failed: ${jsonForTerminal((r.error?.message || r.stderr || r.stdout || "").slice(0, 300))}`,
+    );
   }
-  const data = JSON.parse(r.stdout || "{}") as { embedding?: number[] };
-  if (!data.embedding?.length) {
+  const data = JSON.parse(r.stdout || "{}") as { embedding?: unknown };
+  if (!Array.isArray(data.embedding) || data.embedding.length === 0) {
     throw new Error("ollama embed: empty embedding");
   }
-  return Float32Array.from(data.embedding);
+  const vec = new Float32Array(data.embedding.length);
+  for (let i = 0; i < data.embedding.length; i++) {
+    const v = data.embedding[i];
+    if (typeof v !== "number" || !Number.isFinite(v)) {
+      throw new Error(`ollama embed: non-finite element at index ${i}`);
+    }
+    vec[i] = v;
+  }
+  return vec;
 }
 
 function parseVector(jsonText: string): Float32Array {
-  const arr = JSON.parse(jsonText) as number[];
+  const arr = JSON.parse(jsonText) as unknown;
   if (!Array.isArray(arr) || arr.length === 0) {
     throw new Error("embedder: empty vector");
   }
-  return Float32Array.from(arr);
+  const out = new Float32Array(arr.length);
+  for (let i = 0; i < arr.length; i++) {
+    const v = arr[i];
+    if (typeof v !== "number" || !Number.isFinite(v)) {
+      throw new Error(`embedder: non-finite vector element at index ${i}`);
+    }
+    out[i] = v;
+  }
+  return out;
 }
 
 /**
@@ -238,52 +394,100 @@ function pythonBin(): string {
   return raw && raw.trim() !== "" ? raw.trim() : "python3";
 }
 
-/** Embed one string with MiniLM (subprocess). */
-export function embedMinilm(text: string): Float32Array {
-  const r = spawnSync(pythonBin(), [SCRIPT, text], {
-    encoding: "utf-8",
-    maxBuffer: 16 * 1024 * 1024,
-    timeout: 120_000,
-  });
-  if (r.error) throw r.error;
-  if (r.status !== 0) {
-    throw new Error(
-      `embed_minilm failed (${r.status}): ${(r.stderr || "").slice(0, 400)}`,
-    );
-  }
-  noteTruncation(r.stderr || "");
-  const line = (r.stdout || "").trim().split("\n").filter(Boolean).pop();
-  if (!line) throw new Error("embed_minilm: no stdout");
-  return parseVector(line);
+export function minilmServeCommand(): string[] {
+  return [pythonBin(), SCRIPT, "--serve"];
 }
 
-/** Batch embed (one process). */
-export function embedMinilmBatch(texts: string[]): Float32Array[] {
-  if (texts.length === 0) return [];
-  if (texts.length === 1) return [embedMinilm(texts[0]!)];
-  const r = spawnSync(
-    // Not the literal "python3": the whole point of pythonBin is that PATH
-    // resolves differently for a login shell, and this batch path is the one
-    // the scheduled ingest actually takes.
-    pythonBin(),
-    [SCRIPT, "--json", JSON.stringify(texts)],
-    {
-      encoding: "utf-8",
-      maxBuffer: 64 * 1024 * 1024,
-      timeout: 180_000,
-    },
-  );
+/** UTF-8 bytes of JSON on one stdin write. Under the pipe buffer spawnSync fills in one write. */
+export const STDIN_CAP_BYTES = 12_288;
+
+/** Runs one stdin payload and returns one vector per text in that payload. */
+export type MinilmSpawn = (payload: string) => number[][];
+
+function stdinCapError(bytes: number, capBytes: number): Error {
+  return new Error(`stdin cap exceeded (${bytes} > ${capBytes} bytes)`);
+}
+
+function payloadBytes(texts: readonly string[]): number {
+  return Buffer.byteLength(JSON.stringify(texts), "utf8");
+}
+
+/**
+ * Groups whose JSON fits in `capBytes`, in input order.
+ * A text that does not fit alone throws before any group is returned.
+ */
+export function chunkJsonStdin(texts: readonly string[], capBytes: number): string[][] {
+  const groups: string[][] = [];
+  let current: string[] = [];
+  for (const text of texts) {
+    const alone = payloadBytes([text]);
+    if (alone > capBytes) throw stdinCapError(alone, capBytes);
+    if (current.length === 0) {
+      current = [text];
+      continue;
+    }
+    const next = [...current, text];
+    if (payloadBytes(next) <= capBytes) {
+      current = next;
+      continue;
+    }
+    groups.push(current);
+    current = [text];
+  }
+  if (current.length > 0) groups.push(current);
+  return groups;
+}
+
+function readVectors(stdout: string): number[][] {
+  const line = stdout.trim().split("\n").filter(Boolean).pop();
+  if (!line) throw new Error("embed_minilm: no stdout");
+  const arr = JSON.parse(line) as number[][];
+  if (!Array.isArray(arr)) throw new Error("embed_minilm: expected a JSON array of vectors");
+  return arr;
+}
+
+function spawnMinilmStdin(payload: string): number[][] {
+  const r = spawnSync(pythonBin(), [SCRIPT, "--json", "-"], {
+    input: payload,
+    encoding: "utf-8",
+    maxBuffer: 64 * 1024 * 1024,
+    timeout: 180_000,
+  });
   if (r.error) throw r.error;
+  if (r.status === MINILM_WEIGHTS_REFUSED_EXIT) throw new MinilmIntegrityError(refusalDetail(r.stderr));
   if (r.status !== 0) {
     throw new Error(
-      `embed_minilm batch failed (${r.status}): ${(r.stderr || "").slice(0, 400)}`,
+      `embed_minilm failed (${r.status}): ${jsonForTerminal((r.stderr || "").trim().slice(0, 400))}`,
     );
   }
   noteTruncation(r.stderr || "");
-  const line = (r.stdout || "").trim().split("\n").filter(Boolean).pop();
-  if (!line) throw new Error("embed_minilm batch: no stdout");
-  const arr = JSON.parse(line) as number[][];
-  return arr.map((v) => Float32Array.from(v));
+  return readVectors(r.stdout || "");
+}
+
+/** Embed one string with MiniLM. The text goes on stdin, not argv. */
+export function embedMinilm(text: string): Float32Array {
+  const groups = chunkJsonStdin([text], STDIN_CAP_BYTES);
+  const vecs = spawnMinilmStdin(JSON.stringify(groups[0]));
+  if (vecs.length !== 1 || !vecs[0]) throw new Error("embed_minilm: expected one vector");
+  return Float32Array.from(vecs[0]);
+}
+
+/**
+ * Batch embed. One spawn per group that fits on stdin. A later failure
+ * discards vectors already produced in this call.
+ */
+export function embedMinilmBatch(texts: string[], spawn: MinilmSpawn = spawnMinilmStdin): Float32Array[] {
+  if (texts.length === 0) return [];
+  const groups = chunkJsonStdin(texts, STDIN_CAP_BYTES);
+  const out: Float32Array[] = [];
+  for (const group of groups) {
+    const vecs = spawn(JSON.stringify(group));
+    if (vecs.length !== group.length) {
+      throw new Error(`embed_minilm batch returned ${vecs.length} vectors for ${group.length} texts`);
+    }
+    for (const v of vecs) out.push(Float32Array.from(v));
+  }
+  return out;
 }
 
 export interface EmbedResult {
@@ -373,9 +577,18 @@ function noteTruncation(stderr: string): void {
   }
 }
 
+export function noteMinilmStderr(stderr: string): void {
+  noteTruncation(stderr);
+}
+
 /** Truncation seen in this process, or null if nothing was truncated. */
 export function minilmTruncationSeen(): MinilmTruncation | null {
   return truncationTotals;
+}
+
+/** Clear accumulated truncation counters between independent runs. */
+export function resetMinilmTruncation(): void {
+  truncationTotals = null;
 }
 function warnMinilmFallback(err: unknown): void {
   if (minilmFallbackWarned) return;
@@ -452,6 +665,10 @@ export function embedLocal(
         kind: "minilm",
       };
     } catch (err) {
+      // Weights that were refused are never a reason to write hash vectors, in
+      // auto mode least of all: the probe can pass and a later spawn still be
+      // refused if the file changes in between.
+      if (err instanceof MinilmIntegrityError) throw err;
       if (prefer === "minilm") {
         throw new Error(
           `minilm embed failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -492,6 +709,7 @@ export function embedLocal(
 export function embedLocalBatch(
   texts: string[],
   prefer: EmbedderKind | "auto" = "auto",
+  spawn?: MinilmSpawn,
 ): EmbedResult[] {
   const kind =
     prefer === "auto"
@@ -534,7 +752,7 @@ export function embedLocalBatch(
   }
 
   if (kind === "minilm") {
-    const vecs = embedMinilmBatch(texts);
+    const vecs = embedMinilmBatch(texts, spawn);
     return vecs.map((vector) => ({
       vector,
       model: MINILM_MODEL,

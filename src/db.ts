@@ -1,5 +1,15 @@
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, readFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  statSync,
+  type Stats,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.ts";
@@ -26,22 +36,6 @@ const SCHEMA_FILES = [
 
 function applySchemas(db: DatabaseSync): void {
   db.exec("PRAGMA foreign_keys = ON;");
-  try {
-    db.exec("ALTER TABLE session ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'default'");
-  } catch {
-    /* column exists */
-  }
-  // `CREATE TABLE IF NOT EXISTS` cannot add a column to a table that already
-  // exists, so an added column needs an ALTER for databases in the field. This
-  // runs BEFORE the schema files on purpose: on a fresh database the table does
-  // not exist yet, the ALTER fails with "no such table", and schema.sql then
-  // creates it with the column already in the DDL.
-  //
-  // Unlike the blanket catch above, this one checks what it is swallowing. A
-  // migration that fails for a reason other than "already applied" must not be
-  // silent — a missing pinned_ref does not throw at write time (the column is
-  // nullable), it just makes every later drift report worse, which is exactly
-  // the kind of failure this repo keeps finding months late.
   for (const column of ["pinned_ref", "pinned_root"]) {
     try {
       db.exec(`ALTER TABLE belief_source ADD COLUMN ${column} TEXT`);
@@ -55,6 +49,13 @@ function applySchemas(db: DatabaseSync): void {
   for (const file of SCHEMA_FILES) {
     const sql = readFileSync(join(__dirname, "../sql", file), "utf8");
     db.exec(sql);
+  }
+  // Ensure `session.scope_id` exists after schema_hermes_parity.sql has created `session`.
+  try {
+    db.exec("ALTER TABLE session ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'default'");
+  } catch (err) {
+    const msg = String((err as Error)?.message ?? err);
+    if (!/duplicate column name/i.test(msg)) throw err;
   }
 }
 
@@ -235,6 +236,155 @@ function enableWal(db: DatabaseSync, path: string): void {
   }
 }
 
+/** Permission bits that grant anything to the group or to others. */
+const GROUP_AND_OTHER_BITS = 0o077;
+
+function modeLabel(mode: number): string {
+  return (mode & 0o777).toString(8).padStart(4, "0");
+}
+
+/**
+ * Make sure the database file is readable by its owner alone.
+ *
+ * The file holds note text and OAuth tokens. SQLite creates it with the
+ * process umask applied to 0644, and creates `-wal` and `-shm` with whatever
+ * mode the main file has, so the only moment to get this right for a new
+ * database is before SQLite opens it:
+ *
+ *  - Not there yet: create it empty with mode 0600 (`wx` fails if it appeared in
+ *    the meantime) and let SQLite open an existing file.
+ *  - There, owned by `uid`, with any group or other bit set: chmod 0600, say so
+ *    once on stderr, and give an existing `-wal` and `-shm` the same treatment
+ *    without further lines.
+ *  - There, loose, owned by someone else: leave it alone and say so once.
+ *
+ * `uid` is a parameter so a test can stand in for "someone else". Windows has no
+ * such bits and is skipped. A path that cannot be examined (a dangling symlink)
+ * is left to SQLite, which reports it the way it always did.
+ */
+export function secureDatabaseFile(
+  path: string,
+  uid: number | undefined = process.getuid?.(),
+): void {
+  if (process.platform === "win32" || uid === undefined) return;
+  try {
+    closeSync(openSync(path, "wx", 0o600));
+    return;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  }
+  let info: Stats;
+  try {
+    info = lstatSync(path);
+  } catch {
+    return;
+  }
+  if (!info.isFile()) return;
+  const loose = (info.mode & GROUP_AND_OTHER_BITS) !== 0;
+  if (info.uid !== uid) {
+    if (loose) {
+      process.stderr.write(
+        `chamber: ${path} is readable by other users (${modeLabel(info.mode)}) and ` +
+          `owned by another user (uid ${info.uid}), so it was left as it is\n`,
+      );
+    }
+    return;
+  }
+  if (loose) {
+    try {
+      chmodSync(path, 0o600);
+      process.stderr.write(
+        `chamber: tightened ${path} from ${modeLabel(info.mode)} to 0600 ` +
+          `(it holds note text and tokens)\n`,
+      );
+    } catch (err) {
+      process.stderr.write(
+        `chamber: could not tighten ${path} from ${modeLabel(info.mode)}: ` +
+          `${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
+  }
+  for (const suffix of ["-wal", "-shm"]) {
+    const side = `${path}${suffix}`;
+    try {
+      const sideInfo = lstatSync(side);
+      if (
+        sideInfo.isFile() &&
+        sideInfo.uid === uid &&
+        (sideInfo.mode & GROUP_AND_OTHER_BITS) !== 0
+      ) {
+        chmodSync(side, 0o600);
+      }
+    } catch {
+      // No such sidecar, or one we cannot change: the main file is what holds
+      // the data and the notice above already covered it.
+    }
+  }
+}
+
+/** Per-user fallback path in a 0700 directory, never world-shared /tmp/chamber.sqlite. */
+export function tmpFallbackDbPath(uid: number | undefined = process.getuid?.()): string {
+  const tag = uid !== undefined ? `chamber-${uid}` : "chamber-user";
+  return join(tmpdir(), tag, "chamber.sqlite");
+}
+
+function assertOwnedDirectory(
+  dir: string,
+  uid: number | undefined = process.getuid?.(),
+): void {
+  if (process.platform === "win32" || uid === undefined) return;
+  const st = lstatSync(dir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(
+      `openChamberDb: refusing to use non-directory or symlink parent ${dir}`,
+    );
+  }
+  if (st.uid !== uid) {
+    throw new Error(
+      `openChamberDb: refusing to use directory ${dir} owned by another user (uid ${st.uid})`,
+    );
+  }
+  if ((st.mode & GROUP_AND_OTHER_BITS) !== 0) {
+    chmodSync(dir, 0o700);
+  }
+}
+
+function assertOwnedDatabaseFile(
+  path: string,
+  uid: number | undefined = process.getuid?.(),
+): void {
+  if (process.platform === "win32" || uid === undefined) return;
+  let lst: Stats;
+  try {
+    lst = lstatSync(path);
+  } catch {
+    return;
+  }
+  if (lst.isSymbolicLink()) {
+    if (lst.uid !== uid) {
+      throw new Error(
+        `openChamberDb: refusing to open database symlink ${path} owned by another user (uid ${lst.uid})`,
+      );
+    }
+    try {
+      const target = statSync(path);
+      if (target.isFile() && target.uid !== uid) {
+        throw new Error(
+          `openChamberDb: refusing to open database ${path} targeting a file owned by another user (uid ${target.uid})`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("openChamberDb:")) throw err;
+    }
+    return;
+  }
+  if (lst.isFile() && lst.uid !== uid) {
+    throw new Error(
+      `openChamberDb: refusing to open database ${path} owned by another user (uid ${lst.uid})`,
+    );
+  }
+}
+
 export function openChamberDb(
   path = ":memory:",
   onRedirect?: (actual: string) => void,
@@ -285,17 +435,23 @@ export function openChamberDb(
     );
   }
 
+  const tmpFallback = tmpFallbackDbPath();
   const candidates =
     path === ":memory:"
       ? [":memory:"]
-      : [path, "/tmp/chamber.sqlite", ":memory:"];
+      : [path, tmpFallback, ":memory:"];
 
   let lastErr: unknown;
   for (const p of candidates) {
     try {
-      // Not for `:memory:` — it names no file, and `dirname(":memory:")` is
-      // the process's working directory, which has no business being touched.
-      if (p !== ":memory:") mkdirSync(dirname(p), { recursive: true });
+      if (p !== ":memory:") {
+        mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
+        if (p === tmpFallback) {
+          assertOwnedDirectory(dirname(p));
+        }
+        secureDatabaseFile(p);
+        assertOwnedDatabaseFile(p);
+      }
       const db = new DatabaseSync(p);
       enableWal(db, p);
       applySchemas(db);

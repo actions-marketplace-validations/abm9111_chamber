@@ -22,14 +22,19 @@ import {
   statSync,
 } from "node:fs";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { deleteDocument, upsertDocument } from "./vector.ts";
+import { blobToFloat32, deleteDocument, upsertDocument } from "./vector.ts";
 import {
   embedLocalBatch,
+  MINILM_DIMS,
+  MINILM_MODEL,
+  MinilmIntegrityError,
   minilmTruncationSeen,
   type EmbedResult,
   type MinilmTruncation,
 } from "./embedder.ts";
 import { passagePathOf, passageSourceRef, splitPassages } from "./chunk.ts";
+import { vaultPageHash } from "./vault_page_hash.ts";
+import { createMinilmSession, type MinilmSession } from "./minilm_session.ts";
 
 /**
  * Extensions treated as markdown, compared case-insensitively.
@@ -83,10 +88,12 @@ export interface IngestReport {
   /** Files ingested. Unchanged meaning: one per markdown file stored. */
   ingested: number;
   /**
-   * Rows written. A file is split into passages before embedding, so this is
-   * `>= ingested` and is the number that actually describes the corpus.
+   * Rows written this call, not the size of the corpus. A kept passage is
+   * counted in `unchanged`.
    */
   passages: number;
+  /** Passages kept without a write. The text and the MiniLM vector were already current. */
+  unchanged: number;
   /**
    * Passage rows deleted because the note they came from no longer contains
    * them. Non-zero means a note shrank; see the orphan sweep in
@@ -113,16 +120,18 @@ export interface IngestReport {
   abortKind?: "invalid_exclude" | "unmatched_exclude";
   abortReason?: string;
   /**
-   * Set when the batch embedder threw and the run fell back to the
-   * per-passage path. The corpus is still fully embedded — the singular path
-   * degrades per passage instead of throwing (the documented batch/singular
-   * divergence) — it was just embedded the slow way. One message for the
-   * whole run, the first failure's: per-file repeats are seven hundred
-   * copies of the same broken python.
+   * Set when the batch embedder threw or returned a short array, and this run
+   * used the per-passage path for the passages that needed a vector. Kept
+   * passages are not re-embedded. A file can hold `minilm-l6-v2-q` for a kept
+   * passage and `local-hash-v1` for a passage the fallback just wrote, until
+   * the next run replaces the hash vector. One message for the run, the first
+   * failure's.
    */
   embedFallback?: string;
   /**
-   * Passages whose tail the embedder dropped, when any were.
+   * Passages embedded in this run whose tail the embedder dropped, when any were.
+   * A passage kept because its text and MiniLM vector were already current is not
+   * re-embedded and does not appear here, even if an earlier run truncated it.
    *
    * 256 tokens is all-MiniLM-L6-v2's trained sequence length, so truncating
    * is correct; doing it silently is not. A half-embedded passage produces a
@@ -132,6 +141,24 @@ export interface IngestReport {
    * retrieval rather than as content that was never indexed.
    */
   truncated?: MinilmTruncation;
+}
+
+/**
+ * One place prints the written/kept split, so no caller reports `passages`
+ * (rows written this run) as the size of the corpus.
+ */
+export function formatIngestLine(
+  report: Pick<IngestReport, "ingested" | "passages" | "unchanged">,
+  from?: string,
+): string {
+  const tail = from === undefined ? "" : ` from ${from}`;
+  if (report.unchanged === 0) {
+    return `ingested ${report.ingested} file(s) as ${report.passages} passage(s)${tail}`;
+  }
+  return (
+    `ingested ${report.ingested} file(s): wrote ${report.passages} passage(s), ` +
+    `kept ${report.unchanged} unchanged${tail}`
+  );
 }
 
 export interface IngestOptions {
@@ -149,6 +176,7 @@ export interface IngestOptions {
    * onnxruntime install — production callers should not pass it.
    */
   embedBatch?: (texts: string[]) => EmbedResult[];
+  minilmSession?: () => MinilmSession;
 }
 
 /**
@@ -297,11 +325,9 @@ function normalizeExclude(
     return { ok: false, error: `--exclude ${JSON.stringify(raw)} normalizes to nothing` };
   }
 
-  // Case-insensitive on purpose. On case-insensitive filesystems (APFS by
-  // default) `--exclude private` and a folder named `Private` are the same
-  // folder, and a case-sensitive compare let it through. On a case-sensitive
-  // filesystem this only ever over-excludes, which loses no privacy.
-  const pattern = segments.join("/").toLowerCase();
+  // Case-insensitive + Unicode NFC normalized on purpose so macOS NFD filenames
+  // and case-folded APFS paths match NFC exclude patterns consistently.
+  const pattern = segments.join("/").normalize("NFC").toLowerCase();
   return { ok: true, pattern, segmented: segments.length > 1 };
 }
 
@@ -318,7 +344,7 @@ function matchExclude(
   patterns: ExcludePattern[],
   relPath: string,
 ): ExcludePattern | undefined {
-  const low = relPath.toLowerCase();
+  const low = relPath.normalize("NFC").toLowerCase();
   const segs = low.split("/");
   for (const p of patterns) {
     if (p.segmented) {
@@ -328,6 +354,55 @@ function matchExclude(
     }
   }
   return undefined;
+}
+
+/**
+ * The walk's exclude test, for rows already in the corpus.
+ *
+ * An exclude only ever steered the walk, so adding one to a root that had
+ * already been ingested left every passage beneath it in the index, answering
+ * retrieval, with nothing on disk changed that `prune` could notice. This
+ * exposes the same normalisation and the same segment matching the walk uses,
+ * so "excluded" means one thing in both places.
+ *
+ * `root` is the realpath, as `ingestDirectory` stores it in `ingestRoot`. A
+ * root that no longer resolves gets a plain resolve, which then equals no
+ * stored root and matches nothing — unreachable is never read as excluded.
+ * A pattern `normalizeExclude` rejects is skipped here; `ingest` is the place
+ * that refuses it out loud.
+ */
+export function excludeMatcher(
+  rootInput: string,
+  exclude: readonly string[],
+): { root: string; matches: (relPath: string) => boolean } {
+  const root = realpathOrResolve(rootInput);
+  const patterns: ExcludePattern[] = [];
+  for (const raw of exclude) {
+    const norm = normalizeExclude(raw, root);
+    if (norm.ok) {
+      patterns.push({ raw, pattern: norm.pattern, segmented: norm.segmented, matched: 0 });
+    }
+  }
+  return {
+    root,
+    matches: (relPath) => {
+      const rel = toPosix(relPath);
+      if (matchExclude(patterns, rel) !== undefined) return true;
+      // The walk tests where a symlink points, not only its name: with
+      // `link -> real` and `exclude: ["real"]`, ingest skips link/a.md, and a
+      // matcher reading only the stored `link/a.md` never pruned what an
+      // earlier ingest had written through the link (review, 2026-09-26).
+      let real: string;
+      try {
+        real = realpathSync(join(root, rel));
+      } catch {
+        return false; // gone: findGoneDocuments' business, not this one's
+      }
+      if (!contained(root, real)) return false;
+      const target = relPosix(root, real);
+      return target !== rel && matchExclude(patterns, target) !== undefined;
+    },
+  };
 }
 
 // ─── walk ────────────────────────────────────────────────────────────────────
@@ -341,6 +416,53 @@ interface WalkContext {
   visited: Set<string>;
 }
 
+export interface EntryDecision {
+  action: "skip" | "descend" | "file";
+  skip?: IngestSkip;
+  /**
+   * Set on a `kind: "excluded"` skip only. "name": the entry's own path matched
+   * a pattern, so anything beneath it is matched again on its own path.
+   * "target": a symlink's *target* matched; the walk never descends the link,
+   * so a path beneath it is refused as a whole, not re-matched.
+   */
+  excludedBy?: "name" | "target";
+}
+
+/**
+ * `owners[i]` is the pattern input `i` is counted on, or undefined when it was
+ * rejected or merged into an earlier equal pattern. One slot per input, so a
+ * caller can tell "matched nothing" from "was discarded".
+ */
+function buildWalkPatternsIndexed(
+  root: string,
+  exclude: readonly string[],
+): { patterns: ExcludePattern[]; owners: (ExcludePattern | undefined)[] } {
+  const patterns: ExcludePattern[] = [];
+  const owners: (ExcludePattern | undefined)[] = [];
+  const seen = new Set<string>();
+  for (const raw of exclude) {
+    const norm = normalizeExclude(raw, root);
+    if (!norm.ok || seen.has(norm.pattern)) {
+      owners.push(undefined);
+      continue;
+    }
+    seen.add(norm.pattern);
+    const p: ExcludePattern = {
+      raw,
+      pattern: norm.pattern,
+      segmented: norm.segmented,
+      matched: 0,
+    };
+    patterns.push(p);
+    owners.push(p);
+  }
+  return { patterns, owners };
+}
+
+function buildWalkPatterns(root: string, exclude: readonly string[]): ExcludePattern[] {
+  return buildWalkPatternsIndexed(root, exclude).patterns;
+}
+
 function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -352,7 +474,7 @@ function relPosix(root: string, full: string): string {
 function contained(root: string, candidate: string): boolean {
   if (candidate === root) return true;
   const rel = relative(root, candidate);
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
 /**
@@ -375,6 +497,167 @@ function contained(root: string, candidate: string): boolean {
  * `link -> Private/` cannot launder a deny-listed folder past a pattern that
  * only sees the link's own name.
  */
+export function classifyEntry(ctx: WalkContext, dir: string, entry: string): EntryDecision {
+  const full = join(dir, entry);
+  const rel = relPosix(ctx.root, full);
+
+  // Dotted entries are opt-in. `.trash` holds notes the operator *deleted*;
+  // ingesting it resurrects deleted content into a queryable corpus.
+  if (!ctx.includeDotted && entry.startsWith(".")) {
+    return {
+      action: "skip",
+      skip: {
+        path: rel,
+        kind: "dotted",
+        reason: "dotted entry (pass --include-dotted to ingest it)",
+      },
+    };
+  }
+
+  const hit = matchExclude(ctx.patterns, rel);
+  if (hit) {
+    hit.matched += 1;
+    return {
+      action: "skip",
+      skip: {
+        path: rel,
+        kind: "excluded",
+        reason: `excluded by --exclude ${hit.raw}`,
+      },
+      excludedBy: "name",
+    };
+  }
+
+  let isLink: boolean;
+  try {
+    isLink = lstatSync(full).isSymbolicLink();
+  } catch (err) {
+    return {
+      action: "skip",
+      skip: {
+        path: rel,
+        kind: "unreadable",
+        reason: `unreadable entry: ${errText(err)}`,
+      },
+    };
+  }
+
+  let realFull = full;
+  if (isLink) {
+    try {
+      realFull = realpathSync(full);
+    } catch (err) {
+      // Dangling link, or a loop (ELOOP). Report and keep walking.
+      return {
+        action: "skip",
+        skip: {
+          path: rel,
+          kind: "unreadable",
+          reason: `unresolvable symlink: ${errText(err)}`,
+        },
+      };
+    }
+    if (!contained(ctx.root, realFull)) {
+      return {
+        action: "skip",
+        skip: {
+          path: rel,
+          kind: "symlink_escape",
+          reason: `symlink escapes the ingest root (points at ${realFull})`,
+        },
+      };
+    }
+    // The dotted rule applies to where a link lands, not only to its name:
+    // "notes → .obsidian" and "y.md → .obsidian/x.md" were walked and
+    // indexed without --include-dotted (review E, 2026-09-27).
+    if (!ctx.includeDotted && relPosix(ctx.root, realFull).split("/").some((seg) => seg.startsWith(".") && seg !== "." && seg !== "..")) {
+      return {
+        action: "skip",
+        skip: {
+          path: rel,
+          kind: "dotted",
+          reason: "symlink target is a dotted entry (pass --include-dotted to ingest it)",
+        },
+      };
+    }
+    const targetHit = matchExclude(ctx.patterns, relPosix(ctx.root, realFull));
+    if (targetHit) {
+      targetHit.matched += 1;
+      return {
+        action: "skip",
+        skip: {
+          path: rel,
+          kind: "excluded",
+          reason: `symlink target excluded by --exclude ${targetHit.raw}`,
+        },
+        excludedBy: "target",
+      };
+    }
+  }
+
+  let isDir: boolean;
+  let isFile: boolean;
+  try {
+    const st = statSync(realFull);
+    isDir = st.isDirectory();
+    isFile = st.isFile();
+  } catch (err) {
+    return {
+      action: "skip",
+      skip: {
+        path: rel,
+        kind: "unreadable",
+        reason: `unstattable entry: ${errText(err)}`,
+      },
+    };
+  }
+
+  if (isDir) {
+    let key: string;
+    try {
+      key = realpathSync(realFull);
+    } catch {
+      key = realFull;
+    }
+    if (ctx.visited.has(key)) {
+      return {
+        action: "skip",
+        skip: {
+          path: rel,
+          kind: "cycle",
+          reason: "directory already visited (symlink cycle or duplicate link)",
+        },
+      };
+    }
+    ctx.visited.add(key);
+    return { action: "descend" };
+  }
+
+  if (!isFile) {
+    return {
+      action: "skip",
+      skip: { path: rel, kind: "not_regular_file", reason: "not a regular file" },
+    };
+  }
+
+  // Both the name and, for a link, its target must be notes: "z.md →
+  // data.json" is JSON, and "c.txt → c.md" would store a note a second time
+  // under a name that is not one (review F).
+  const ext = extname(entry).toLowerCase();
+  const targetExt = extname(realFull).toLowerCase();
+  if (!MARKDOWN_EXTENSIONS.includes(ext) || !MARKDOWN_EXTENSIONS.includes(targetExt)) {
+    return {
+      action: "skip",
+      skip: {
+        path: rel,
+        kind: "unsupported_extension",
+        reason: `unsupported extension ${ext || "(none)"} (ingesting ${MARKDOWN_EXTENSIONS.join(", ")})`,
+      },
+    };
+  }
+  return { action: "file" };
+}
+
 function walk(ctx: WalkContext, dir: string): void {
   let entries: string[];
   try {
@@ -387,129 +670,109 @@ function walk(ctx: WalkContext, dir: string): void {
     });
     return;
   }
-
   for (const entry of entries) {
-    const full = join(dir, entry);
-    const rel = relPosix(ctx.root, full);
-
-    // Dotted entries are opt-in. `.trash` holds notes the operator *deleted*;
-    // ingesting it resurrects deleted content into a queryable corpus.
-    if (!ctx.includeDotted && entry.startsWith(".")) {
-      ctx.skipped.push({
-        path: rel,
-        kind: "dotted",
-        reason: "dotted entry (pass --include-dotted to ingest it)",
-      });
+    const decision = classifyEntry(ctx, dir, entry);
+    if (decision.action === "skip") {
+      ctx.skipped.push(decision.skip!);
       continue;
     }
-
-    const hit = matchExclude(ctx.patterns, rel);
-    if (hit) {
-      hit.matched += 1;
-      ctx.skipped.push({
-        path: rel,
-        kind: "excluded",
-        reason: `excluded by --exclude ${hit.raw}`,
-      });
+    if (decision.action === "descend") {
+      walk(ctx, join(dir, entry));
       continue;
     }
-
-    let isLink: boolean;
-    try {
-      isLink = lstatSync(full).isSymbolicLink();
-    } catch (err) {
-      ctx.skipped.push({
-        path: rel,
-        kind: "unreadable",
-        reason: `unreadable entry: ${errText(err)}`,
-      });
-      continue;
-    }
-
-    let realFull = full;
-    if (isLink) {
-      try {
-        realFull = realpathSync(full);
-      } catch (err) {
-        // Dangling link, or a loop (ELOOP). Report and keep walking.
-        ctx.skipped.push({
-          path: rel,
-          kind: "unreadable",
-          reason: `unresolvable symlink: ${errText(err)}`,
-        });
-        continue;
-      }
-      if (!contained(ctx.root, realFull)) {
-        ctx.skipped.push({
-          path: rel,
-          kind: "symlink_escape",
-          reason: `symlink escapes the ingest root (points at ${realFull})`,
-        });
-        continue;
-      }
-      const targetHit = matchExclude(ctx.patterns, relPosix(ctx.root, realFull));
-      if (targetHit) {
-        targetHit.matched += 1;
-        ctx.skipped.push({
-          path: rel,
-          kind: "excluded",
-          reason: `symlink target excluded by --exclude ${targetHit.raw}`,
-        });
-        continue;
-      }
-    }
-
-    let isDir: boolean;
-    let isFile: boolean;
-    try {
-      const st = statSync(realFull);
-      isDir = st.isDirectory();
-      isFile = st.isFile();
-    } catch (err) {
-      ctx.skipped.push({
-        path: rel,
-        kind: "unreadable",
-        reason: `unstattable entry: ${errText(err)}`,
-      });
-      continue;
-    }
-
-    if (isDir) {
-      let key: string;
-      try {
-        key = realpathSync(realFull);
-      } catch {
-        key = realFull;
-      }
-      if (ctx.visited.has(key)) {
-        ctx.skipped.push({
-          path: rel,
-          kind: "cycle",
-          reason: "directory already visited (symlink cycle or duplicate link)",
-        });
-        continue;
-      }
-      ctx.visited.add(key);
-      walk(ctx, full);
-      continue;
-    }
-
-    if (!isFile) {
-      ctx.skipped.push({ path: rel, kind: "not_regular_file", reason: "not a regular file" });
-      continue;
-    }
-
-    const ext = extname(entry).toLowerCase();
-    if (!MARKDOWN_EXTENSIONS.includes(ext)) {
-      ctx.skipped.push({
-        path: rel,
-        kind: "unsupported_extension",
-        reason: `unsupported extension ${ext || "(none)"} (ingesting ${MARKDOWN_EXTENSIONS.join(", ")})`,
-      });
-      continue;
-    }
-    ctx.files.push(full);
+    ctx.files.push(join(dir, entry));
   }
+}
+
+export function pathRefusal(
+  rootInput: string,
+  exclude: readonly string[],
+  absPath: string,
+): IngestSkip | null {
+  let root: string;
+  try {
+    root = realpathSync(resolve(rootInput));
+  } catch (err) {
+    return {
+      path: ".",
+      kind: "unreadable",
+      reason: `ingest root is unreadable: ${rootInput} — ${errText(err)}`,
+    };
+  }
+  const rel = relative(root, absPath);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    return {
+      path: relPosix(root, absPath),
+      kind: "symlink_escape",
+      reason: `symlink escapes the ingest root (points at ${absPath})`,
+    };
+  }
+  const ctx: WalkContext = {
+    root,
+    patterns: buildWalkPatterns(root, exclude),
+    includeDotted: false,
+    files: [],
+    skipped: [],
+    visited: new Set([root]),
+  };
+  const segments = rel.split(sep).filter((s) => s !== "" && s !== ".");
+  let dir = root;
+  for (let i = 0; i < segments.length; i++) {
+    const entry = segments[i]!;
+    const decision = classifyEntry(ctx, dir, entry);
+    if (decision.action === "skip") {
+      // Only a name-excluded entry is walked through: its children are matched
+      // again on their own paths. A link whose target is excluded is never
+      // descended by ingest, so what lies beneath it is refused here too.
+      if (
+        decision.skip!.kind === "excluded" &&
+        decision.excludedBy === "name" &&
+        i < segments.length - 1
+      ) {
+        dir = join(dir, entry);
+        continue;
+      }
+      return decision.skip!;
+    }
+    if (decision.action === "file") {
+      if (i === segments.length - 1) return null;
+      return {
+        path: relPosix(root, join(dir, entry)),
+        kind: "not_regular_file",
+        reason: "not a regular file",
+      };
+    }
+    dir = join(dir, entry);
+  }
+  return {
+    path: relPosix(root, absPath),
+    kind: "not_regular_file",
+    reason: "not a regular file",
+  };
+}
+
+export function countExcludeMatches(
+  rootInput: string,
+  exclude: readonly string[],
+): { raw: string; matched: number; unreadable?: boolean }[] {
+  let root: string;
+  try {
+    root = realpathSync(resolve(rootInput));
+  } catch {
+    return exclude.map((raw) => ({ raw, matched: 0, unreadable: true }));
+  }
+  const { patterns, owners } = buildWalkPatternsIndexed(root, exclude);
+  const ctx: WalkContext = {
+    root,
+    patterns,
+    includeDotted: false,
+    files: [],
+    skipped: [],
+    visited: new Set([root]),
+  };
+  walk(ctx, root);
+  // One row per input, in input order. A rejected or merged pattern is 0.
+  return exclude.map((raw, i) => ({ raw, matched: owners[i]?.matched ?? 0 }));
 }
 
 // ─── identity ────────────────────────────────────────────────────────────────
@@ -528,6 +791,52 @@ function readIngestRoot(json: string | null): string | null {
   return null;
 }
 
+function readSection(json: string | null): number | string | undefined {
+  if (!json) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (parsed !== null && typeof parsed === "object") {
+      const v = (parsed as { section?: unknown }).section;
+      if (typeof v === "number" || typeof v === "string") return v;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/** Ids whose stored vector is a finite 384-d MiniLM blob. A label alone is not enough. */
+function soundMiniLmIds(db: DatabaseSync, ids: readonly string[]): Set<string> {
+  const ok = new Set<string>();
+  for (let i = 0; i < ids.length; i += 400) {
+    const slice = ids.slice(i, i + 400);
+    const rows = db
+      .prepare(
+        `SELECT document_id, dims, vector_blob FROM vector_embedding
+         WHERE document_id IN (${slice.map(() => "?").join(",")})`,
+      )
+      .all(...slice) as { document_id: string; dims: number; vector_blob: Buffer }[];
+    for (const r of rows) {
+      if (r.dims !== MINILM_DIMS || r.vector_blob.byteLength !== MINILM_DIMS * 4) continue;
+      let floats: Float32Array;
+      try {
+        floats = blobToFloat32(r.vector_blob);
+      } catch {
+        continue;
+      }
+      let finite = true;
+      for (let n = 0; n < floats.length; n++) {
+        if (!Number.isFinite(floats[n])) {
+          finite = false;
+          break;
+        }
+      }
+      if (finite) ok.add(r.document_id);
+    }
+  }
+  return ok;
+}
+
 function stripMarkdownExt(ref: string): string {
   const ext = extname(ref).toLowerCase();
   return MARKDOWN_EXTENSIONS.includes(ext) ? ref.slice(0, -ext.length) : ref;
@@ -535,10 +844,11 @@ function stripMarkdownExt(ref: string): string {
 
 // ─── ingest ──────────────────────────────────────────────────────────────────
 
-export function ingestDirectory(
+function ingestDirectoryBody(
   db: DatabaseSync,
   rootInput: string,
-  opts: IngestOptions = {},
+  opts: IngestOptions,
+  session: MinilmSession,
 ): IngestReport {
   let root: string;
   try {
@@ -560,6 +870,7 @@ export function ingestDirectory(
       return {
         ingested: 0,
         passages: 0,
+        unchanged: 0,
         removed: 0,
         skipped: [],
         documentIds: [],
@@ -602,6 +913,7 @@ export function ingestDirectory(
   const report: IngestReport = {
     ingested: 0,
     passages: 0,
+    unchanged: 0,
     removed: 0,
     skipped: ctx.skipped,
     documentIds: [],
@@ -636,20 +948,34 @@ export function ingestDirectory(
     ref: string;
     /** Recorded ingest root, or null for a row written before roots existed. */
     rowRoot: string | null;
+    snapshotHash: string;
+    model: string | null;
+    section: number | string | undefined;
   }
   const existingByPath = new Map<string, ExistingRow[]>();
   for (const row of db
     .prepare(
-      `SELECT id, source_ref, metadata_json FROM vector_document
-       WHERE source_kind = 'vault_page' AND source_ref IS NOT NULL`,
+      `SELECT d.id, d.source_ref, d.snapshot_hash, d.metadata_json, e.model
+       FROM vector_document d
+       LEFT JOIN vector_embedding e ON e.document_id = d.id
+       WHERE d.source_kind = 'vault_page' AND d.source_ref IS NOT NULL`,
     )
-    .all() as { id: string; source_ref: string; metadata_json: string | null }[]) {
+    .all() as {
+      id: string;
+      source_ref: string;
+      snapshot_hash: string;
+      metadata_json: string | null;
+      model: string | null;
+    }[]) {
     const path = passagePathOf(row.source_ref);
     const list = existingByPath.get(path);
     const entry: ExistingRow = {
       id: row.id,
       ref: row.source_ref,
       rowRoot: readIngestRoot(row.metadata_json),
+      snapshotHash: row.snapshot_hash,
+      model: row.model,
+      section: readSection(row.metadata_json),
     };
     if (list) list.push(entry);
     else existingByPath.set(path, [entry]);
@@ -770,52 +1096,98 @@ export function ingestDirectory(
 
     const docTitle = title ?? stripMarkdownExt(path);
 
+    const rowById = new Map(owned.map((o) => [o.id, o]));
+    const sound = soundMiniLmIds(db, owned.map((o) => o.id));
+    const pending: {
+      body: string;
+      sourceRef: string;
+      title: string;
+      id: string | undefined;
+      section: number;
+    }[] = [];
+    const writtenIds = new Set<string>();
+    for (const p of passages) {
+      const sourceRef = passageSourceRef(path, p.index);
+      // One title value is hashed and stored. Hashing a different title than
+      // upsertDocument receives would skip a heading change.
+      const title = passageTitle(docTitle, p.headings);
+      const hash = vaultPageHash({ title, body: p.body, source_ref: sourceRef });
+      const existingId = idByRef.get(sourceRef);
+      const row = existingId ? rowById.get(existingId) : undefined;
+      // `row.ref === sourceRef` keeps an adopted pre-chunking row (ref is the
+      // bare path) out of the skip: it must be re-keyed to `path#p0` by a write.
+      if (
+        row &&
+        row.ref === sourceRef &&
+        row.snapshotHash === hash &&
+        row.model === MINILM_MODEL &&
+        sound.has(row.id) &&
+        row.section === p.section
+      ) {
+        writtenIds.add(row.id);
+        report.unchanged += 1;
+        continue;
+      }
+      pending.push({ body: p.body, sourceRef, title, id: existingId, section: p.section });
+    }
+
     // One batch call per file instead of one embedder spawn per passage —
     // the "single largest performance win available in the ingest path" per
     // KNOWN_LIMITATIONS entry 15 (~158 ms/spawn × 28k passages ≈ 75 minutes).
     // The batch path THROWS where the per-passage path degrades to hash
-    // vectors; on throw this run falls back to the per-passage path for this
-    // file — whole-file, never half-batched, so a corpus can not end up with
-    // half its passages in one embedding space and half in another — and the
-    // report says so once (`embedFallback`). Positional correspondence is by
-    // array order: bodies are mapped from `passages` and consumed by the same
-    // array's loop below, so `p.index` semantics never enter into it.
+    // vectors; on throw this run falls back to the per-passage path for the
+    // passages that need a vector, and the report says so once
+    // (`embedFallback`).
+    //
+    // The batch is the passages that need a vector, in this list's order.
+    // Vector i belongs to pending[i]. Zipping it onto `passages` would attach
+    // a new vector to a passage that was kept. An empty list makes no call.
+    // A short result is discarded: the fallback embeds this list only, and a
+    // file may then hold MiniLM for what was kept and a hash vector for what
+    // the fallback wrote.
     let embeds: EmbedResult[] | undefined;
-    try {
-      const batch = (opts.embedBatch ?? embedLocalBatch)(
-        passages.map((p) => p.body),
-      );
-      // A short batch would silently shift every later passage into the
-      // wrong vector; treat it as the failure it is.
-      embeds = batch.length === passages.length ? batch : undefined;
-      if (!embeds) throw new Error(`batch returned ${batch.length} vectors for ${passages.length} passages`);
-    } catch (err) {
-      embeds = undefined;
-      report.embedFallback ??= errText(err);
-    }
-
-    const writtenIds = new Set<string>();
-    for (let i = 0; i < passages.length; i++) {
-      const p = passages[i]!;
-      const sourceRef = passageSourceRef(path, p.index);
-      const doc = upsertDocument(db, {
-        id: idByRef.get(sourceRef),
-        sourceKind: "vault_page",
-        sourceRef,
-        // The heading breadcrumb is in the title as well as the body: the body
-        // is what gets embedded, the title is what a citation is rendered as.
-        // Both are pin-hash inputs, so renaming a heading correctly shows up
-        // as drift on every passage under it.
-        title: passageTitle(docTitle, p.headings),
-        body: p.body,
-        metadata: { ingestRoot: root },
-        ...(embeds
-          ? { embedding: embeds[i]!.vector, model: embeds[i]!.model }
-          : {}),
-      });
-      report.passages += 1;
-      report.documentIds.push(doc.id);
-      writtenIds.add(doc.id);
+    if (pending.length > 0) {
+      try {
+        const embed =
+          opts.embedBatch ?? ((texts: string[]) => embedLocalBatch(texts, "auto", session.send));
+        const batch = embed(pending.map((p) => p.body));
+        embeds = batch.length === pending.length ? batch : undefined;
+        if (!embeds) {
+          throw new Error(
+            `batch returned ${batch.length} vectors for ${pending.length} passages`,
+          );
+        }
+      } catch (err) {
+        try {
+          session.stop();
+        } catch {
+          // The batch error is the one the report keeps.
+        }
+        if (err instanceof MinilmIntegrityError) throw err;
+        embeds = undefined;
+        report.embedFallback ??= errText(err);
+      }
+      for (let i = 0; i < pending.length; i++) {
+        const item = pending[i]!;
+        const doc = upsertDocument(db, {
+          id: item.id,
+          sourceKind: "vault_page",
+          sourceRef: item.sourceRef,
+          // The heading breadcrumb is in the title as well as the body: the body
+          // is what gets embedded, the title is what a citation is rendered as.
+          // Both are pin-hash inputs, so renaming a heading correctly shows up
+          // as drift on every passage under it.
+          title: item.title,
+          body: item.body,
+          metadata: { ingestRoot: root, section: item.section },
+          ...(embeds
+            ? { embedding: embeds[i]!.vector, model: embeds[i]!.model }
+            : {}),
+        });
+        report.passages += 1;
+        report.documentIds.push(doc.id);
+        writtenIds.add(doc.id);
+      }
     }
 
     // Shrink sweep. A note edited from 10 passages down to 4 leaves 6 rows
@@ -840,13 +1212,35 @@ export function ingestDirectory(
     report.ingested += 1;
   }
 
-  // Read once at the end rather than per file: the embedder accumulates across
-  // every batch this process ran, and an operator's question is how much of
-  // the corpus lost its tail, not which file was last to lose some.
-  const truncated = minilmTruncationSeen();
-  if (truncated) report.truncated = truncated;
-
   return report;
+}
+
+export function ingestDirectory(
+  db: DatabaseSync,
+  rootInput: string,
+  opts: IngestOptions = {},
+): IngestReport {
+  const session = (opts.minilmSession ?? createMinilmSession)();
+  let bodyError: unknown;
+  let didThrow = false;
+  let report: IngestReport | undefined;
+  try {
+    report = ingestDirectoryBody(db, rootInput, opts, session);
+  } catch (err) {
+    bodyError = err;
+    didThrow = true;
+  }
+  session.close();
+  if (didThrow) {
+    if (bodyError instanceof Error && bodyError.cause === undefined && session.cleanupError) {
+      bodyError.cause = session.cleanupError;
+    }
+    throw bodyError;
+  }
+  if (session.cleanupError) throw session.cleanupError;
+  const truncated = minilmTruncationSeen();
+  if (truncated && report) report.truncated = truncated;
+  return report!;
 }
 
 /**

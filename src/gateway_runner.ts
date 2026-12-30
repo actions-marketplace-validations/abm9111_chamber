@@ -4,6 +4,9 @@
  *
  *   TELEGRAM_BOT_TOKEN=... node --experimental-strip-types src/gateway_runner.ts
  *
+ * Telegram answers only the numeric user ids in CHAMBER_TELEGRAM_ALLOWED_USERS
+ * (empty = nobody); see `canTelegramTalk` in src/gateway.ts.
+ *
  * The database is whichever one Chamber's settings name (CHAMBER_DB, then the
  * config file, then the durable default) — see `openConfiguredDb` in src/db.ts.
  */
@@ -12,6 +15,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { openConfiguredDb } from "./db.ts";
+import { applyModelEnv, loadConfig } from "./config.ts";
 import {
   type GatewayAdapter,
   type InboundMessage,
@@ -22,15 +26,21 @@ import { startSession, appendMessage } from "./sessions.ts";
 import { completeSync, syncCompletionAvailable } from "./model.ts";
 import { enforceReplyContract } from "./contract.ts";
 import { commitBelief } from "./commit_belief.ts";
-import { spendLastHours, formatSpendFooter } from "./spend.ts";
+import { assertSpendBudget, spendLastHours, formatSpendFooter } from "./spend.ts";
+import {
+  checkRateLimit,
+  quarantineUntrustedText,
+  stripInvisibleNoise,
+  surfaceRateKey,
+} from "./surface_harden.ts";
 import { appendAudit } from "./audit.ts";
 import { runExpiryJob } from "./expiry.ts";
 import { profileContext } from "./profiles.ts";
 import { matchSkills } from "./skills_registry.ts";
 import { sha256, newId } from "./hash.ts";
-import { spawnSync } from "node:child_process";
+import { httpSync } from "./http_sync.ts";
 
-class DiscordGateway implements GatewayAdapter {
+export class DiscordGateway implements GatewayAdapter {
   name = "discord" as const;
   private token: string;
   constructor(token = process.env.DISCORD_BOT_TOKEN ?? "") {
@@ -56,26 +66,22 @@ class DiscordGateway implements GatewayAdapter {
   }
   async send(msg: { channel: "discord"; chatId: string; text: string }): Promise<void> {
     if (!this.token) return;
-    spawnSync(
-      "curl",
-      [
-        "-s",
-        "-X",
-        "POST",
-        `https://discord.com/api/v10/channels/${msg.chatId}/messages`,
-        "-H",
-        `Authorization: Bot ${this.token}`,
-        "-H",
-        "Content-Type: application/json",
-        "-d",
-        JSON.stringify({ content: msg.text.slice(0, 1900) }),
-      ],
-      { encoding: "utf-8" },
-    );
+    // This call had no timeout at all; a stalled Discord would have held the
+    // runner's only thread indefinitely.
+    httpSync({
+      url: `https://discord.com/api/v10/channels/${msg.chatId}/messages`,
+      method: "POST",
+      headers: {
+        Authorization: `Bot ${this.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ content: msg.text.slice(0, 1900) }),
+      timeoutSec: 30,
+    });
   }
 }
 
-class SlackGateway implements GatewayAdapter {
+export class SlackGateway implements GatewayAdapter {
   name = "slack" as const;
   private token: string;
   constructor(token = process.env.SLACK_BOT_TOKEN ?? "") {
@@ -96,22 +102,16 @@ class SlackGateway implements GatewayAdapter {
   }
   async send(msg: { channel: "slack"; chatId: string; text: string }): Promise<void> {
     if (!this.token) return;
-    spawnSync(
-      "curl",
-      [
-        "-s",
-        "-X",
-        "POST",
-        "https://slack.com/api/chat.postMessage",
-        "-H",
-        `Authorization: Bearer ${this.token}`,
-        "-H",
-        "Content-Type: application/json",
-        "-d",
-        JSON.stringify({ channel: msg.chatId, text: msg.text.slice(0, 3900) }),
-      ],
-      { encoding: "utf-8" },
-    );
+    httpSync({
+      url: "https://slack.com/api/chat.postMessage",
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ channel: msg.chatId, text: msg.text.slice(0, 3900) }),
+      timeoutSec: 30,
+    });
   }
 }
 
@@ -126,24 +126,56 @@ export function openGatewayDb(): DatabaseSync {
   return openConfiguredDb();
 }
 
-function gatedTurn(message: string, channel: string, chatId: string): string {
-  // Asked before anything is written. Every one of these surfaces commits an
-  // observation, opens a session and writes audit rows before it reaches
-  // completeSync, which refuses the openai mode by design — so the ledger gained
-  // rows and the caller gained an exception, in that order. Guarding only the
-  // CLI left four other surfaces reproducing the exact defect the guard was
-  // written to remove.
+let sharedGatewayDb: DatabaseSync | null = null;
+function getGatewayDb(): DatabaseSync {
+  if (!sharedGatewayDb) {
+    sharedGatewayDb = openGatewayDb();
+  }
+  return sharedGatewayDb;
+}
+
+function closeGatewayDb(): void {
+  if (!sharedGatewayDb) return;
+  try {
+    sharedGatewayDb.close();
+  } catch {
+    /* ignore */
+  }
+  sharedGatewayDb = null;
+}
+
+function gatedTurn(
+  message: string,
+  channel: string,
+  chatId: string,
+  userId?: string,
+): string {
   const model = syncCompletionAvailable();
   if (!model.ok) return `turn unavailable: ${model.reason}`;
 
-  const db = openGatewayDb();
+  const rl = checkRateLimit(surfaceRateKey(channel, userId ?? chatId, chatId));
+  if (!rl.ok) {
+    return `rate limited — retry in ${Math.ceil((rl.retryAfterMs ?? 5_000) / 1000)}s`;
+  }
+
+  const db = getGatewayDb();
+  const budget = assertSpendBudget(db);
+  if (!budget.ok) return `blocked: ${budget.reason}`;
+
+  const cleaned = stripInvisibleNoise(message);
+  const srcKind: "discord" | "slack" | "telegram" | "http" | "cli" =
+    channel === "telegram" || channel === "discord" || channel === "slack" || channel === "http"
+      ? channel
+      : "cli";
+  const framed = quarantineUntrustedText(cleaned, srcKind);
+
   runExpiryJob(db);
   const turnId = newId("trn");
   const sessionId = startSession(db, {
     channel: channel as "telegram" | "cli" | "http",
     title: `${channel}:${chatId}`,
   });
-  appendMessage(db, sessionId, "user", message, turnId);
+  appendMessage(db, sessionId, "user", cleaned, turnId);
 
   appendAudit(db, {
     category: "session",
@@ -151,17 +183,17 @@ function gatedTurn(message: string, channel: string, chatId: string): string {
     actor: "human",
     turnId,
     sessionId,
-    detail: { channel, chatId, message: message.slice(0, 200) },
+    detail: { channel, chatId, message: cleaned.slice(0, 200) },
   });
 
   commitBelief(db, {
     type: "observation",
-    text: `user said: ${message.slice(0, 240)}`,
+    text: `user said: ${cleaned.slice(0, 240)}`,
     sources: [
       {
         kind: "transcript",
         refId: turnId,
-        snapshotHash: sha256(message),
+        snapshotHash: sha256(cleaned),
         provenance: "transcript",
       },
     ],
@@ -171,7 +203,7 @@ function gatedTurn(message: string, channel: string, chatId: string): string {
     turnId,
   });
 
-  const skills = matchSkills(db, message);
+  const skills = matchSkills(db, cleaned);
   const profiles = profileContext(db);
   const system = [
     "You are Chamber. Prefer observations over assertions. Mark uncertainty.",
@@ -186,12 +218,12 @@ function gatedTurn(message: string, channel: string, chatId: string): string {
   const completion = completeSync(db, {
     messages: [
       { role: "system", content: system },
-      { role: "user", content: message },
+      { role: "user", content: framed },
     ],
     channel: "chat",
     turnId,
     sessionId,
-    userText: message,
+    userText: cleaned,
   });
 
   const contract = enforceReplyContract(db, completion.text, {
@@ -225,6 +257,7 @@ function gatedTurn(message: string, channel: string, chatId: string): string {
 }
 
 async function main(): Promise<void> {
+  applyModelEnv(loadConfig());
   const mode = (process.argv[2] ?? process.env.CHAMBER_GATEWAY ?? "auto").toLowerCase();
   const adapters: GatewayAdapter[] = [];
 
@@ -251,17 +284,30 @@ async function main(): Promise<void> {
     `Chamber gateway starting: ${adapters.map((a) => a.name).join(", ")}`,
   );
 
+  let shuttingDown = false;
+  const shutdown = (): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void Promise.allSettled(adapters.map((a) => a.stop?.())).finally(() => {
+      closeGatewayDb();
+      process.exit(0);
+    });
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+
   await Promise.all(
     adapters.map((adapter) =>
       adapter.start(async (msg) => {
         try {
-          return gatedTurn(msg.text, msg.channel, msg.chatId);
+          return gatedTurn(msg.text, msg.channel, msg.chatId, msg.userId);
         } catch (e) {
           return `Chamber error: ${String(e).slice(0, 200)}`;
         }
       }),
     ),
   );
+  closeGatewayDb();
 }
 
 /**

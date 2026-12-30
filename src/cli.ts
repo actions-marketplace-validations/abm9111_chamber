@@ -50,6 +50,7 @@ import {
   type LexicalSearchError,
 } from "./vector.ts";
 import {
+  formatIngestLine,
   ingestDirectory,
   parseIngestArgs,
   type IngestSkipKind,
@@ -57,11 +58,16 @@ import {
 import { completeSync, syncCompletionAvailable } from "./model.ts";
 import { enforceReplyContract } from "./contract.ts";
 import { runAsk, stubDisclosure } from "./ask.ts";
+import { JOB_LABEL, RELEASE_SUBDIR, SNAPSHOT_JOB_LABEL, pinRelease, systemLaunchctl } from "./release_pin.ts";
 import {
   buildVerifyReport,
+  findExcludedDocuments,
   findGoneDocuments,
   ingestRootStatus,
-  pruneGoneDocuments,
+  countPinned,
+  documentIdsOfFiles,
+  forgetExcludedPinPaths,
+  pruneDocuments,
 } from "./pins.ts";
 import { runExpiryJob } from "./expiry.ts";
 import { indexCodeTree, searchCode } from "./code_index.ts";
@@ -203,22 +209,16 @@ function dbPath(): string {
 /**
  * Open the resolved database.
  *
- * `openChamberDb` creates the parent directory, and on a location it cannot
- * use falls back to `/tmp/chamber.sqlite` then `:memory:` — announcing every
- * such redirect on stderr, naming both paths. This catch is the last one:
- * anything that reaches it (a corrupt database, a broken `sql/*.sql`) is a
- * failure `openChamberDb` deliberately refuses to relocate. Dropping into
- * `:memory:` here keeps a command from dying outright, but it must not do so
- * quietly — every write this run makes is discarded at exit, and `banner()`
- * would otherwise still print the durable path it never opened.
+ * `openChamberDb` creates the parent directory, and on an unusable location
+ * falls back to a per-UID temp database then `:memory:` — announcing every
+ * such redirect on stderr, naming both paths. Anything that reaches this catch
+ * (a corrupt database, ownership refusal, or broken `sql/*.sql`) fails closed
+ * with exit code 1 rather than dropping into `:memory:`, which would mask
+ * corruption or drift with a green exit 0.
  *
- * `openChamberDb`'s own fallbacks needed the same treatment and were not
- * getting it. The `:memory:` leg below repoints `resolvedDbPath`, so `banner()`
- * follows the data; the `/tmp` leg inside `openChamberDb` updated nothing, so
- * stdout kept announcing the durable path while rows landed in
- * `/tmp/chamber.sqlite` and only stderr disagreed — which made
- * `chamber status 2>/dev/null` a confident lie. The `onRedirect` callback
- * closes that: wherever the data actually goes, that is what gets printed.
+ * The `onRedirect` callback repoints `resolvedDbPath` whenever `openChamberDb`
+ * redirects to the per-UID temp fallback or `:memory:`, so `banner()` always
+ * prints the path actually opened.
  */
 function open(): DatabaseSync {
   const requested = dbPath();
@@ -228,14 +228,11 @@ function open(): DatabaseSync {
     });
   } catch (err) {
     process.stderr.write(
-      `chamber: WARNING — could not open the database at ${requested}: ` +
+      `chamber: ERROR — could not open the database at ${requested}: ` +
         `${formatErrorChain(err).join("; ")}\n` +
-        `chamber: WARNING — storing data at :memory: instead. ` +
-        `Data written now will NOT be in ${requested}; it is discarded when ` +
-        `this command exits.\n`,
+        `chamber: refusing to fall back to :memory: (would mask corruption or drift).\n`,
     );
-    resolvedDbPath = ":memory:";
-    return openChamberDb(":memory:");
+    process.exit(1);
   }
 }
 
@@ -459,7 +456,9 @@ function runTurn(db: DatabaseSync, message: string): void {
             ? "○"
             : r.status === "UNSUPPORTED"
               ? "⚠"
-              : "✗";
+              : r.status === "HEADING"
+                ? "·"
+                : "✗";
     console.log(
       `  ${mark} contract ${c.kind}/${r.status}${r.reason ? ` — ${r.reason}` : ""}`,
     );
@@ -553,7 +552,12 @@ function cmdApprove(db: DatabaseSync, writeId: string): void {
     process.exitCode = 1;
     return;
   }
-  markApplied(db, id);
+  const applied = markApplied(db, id);
+  if (!applied.ok) {
+    console.error(applied.reason);
+    process.exitCode = 1;
+    return;
+  }
   console.log(`approved + applied ${id}`);
   printQueue(db);
 }
@@ -862,12 +866,39 @@ function cmdConfig(rest: string[]): void {
   }
 }
 
+/**
+ * `chamber pin <tag>`: keep ~/.local/share/chamber-release detached at a
+ * release tag and point the 08:30 job at it. See src/release_pin.ts. Like
+ * `init` and `config show`, this runs before config load and never opens the
+ * database. It touches neither, and it must work when either is broken.
+ */
+function cmdPin(rest: string[]): number {
+  const tag = rest[0];
+  if (rest.length !== 1 || tag === undefined) {
+    console.error("usage: chamber pin <tag>");
+    return 1;
+  }
+  const r = pinRelease({
+    tag,
+    sourceRoot: join(dirname(fileURLToPath(import.meta.url)), ".."),
+    releaseDir: join(homedir(), RELEASE_SUBDIR),
+    plistPath: join(homedir(), "Library", "LaunchAgents", `${JOB_LABEL}.plist`),
+    snapshotPlistPath: join(homedir(), "Library", "LaunchAgents", `${SNAPSHOT_JOB_LABEL}.plist`),
+    launchctl: systemLaunchctl,
+  });
+  for (const line of r.out) console.log(line);
+  for (const line of r.err) console.error(line);
+  return r.code;
+}
+
 function help(): void {
   console.log(`Chamber CLI — minimal vertical slice
 
 Usage:
   init [--force]                     write a starter config file
   config show                        print every setting and where it came from
+  pin <tag>                          run the 08:30 job from a release checkout at that tag
+  --version                          print the version (works with a broken config)
   chamber turn "<message>"     Run one gated turn (stub model)
   chamber status               Spend + queue + counts
   chamber queue                List pending writes
@@ -949,6 +980,18 @@ async function main(): Promise<void> {
     return;
   }
 
+  // Before any config load: "what version is this" gets asked most when
+  // something is broken, and a broken config must not stop the answer.
+  // `../package.json` resolves from src/ in a clone and from dist/ in the
+  // published tarball alike.
+  if (cmd === "--version" || cmd === "-v" || cmd === "version") {
+    const pkg = JSON.parse(
+      readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8"),
+    ) as { version: string };
+    console.log(pkg.version);
+    return;
+  }
+
   // `init` and `config show` exist to create or diagnose the file the block
   // below loads, so neither may depend on that load succeeding first:
   // routed through it, a broken config would block `init --force` from ever
@@ -980,6 +1023,10 @@ async function main(): Promise<void> {
   }
   if (cmd === "config") {
     cmdConfig(rest);
+    return;
+  }
+  if (cmd === "pin") {
+    process.exitCode = cmdPin(rest);
     return;
   }
 
@@ -1097,13 +1144,12 @@ async function main(): Promise<void> {
           );
           return false;
         }
-        console.log(
-          `ingested ${r.ingested} file(s) as ${r.passages} passage(s) from ${path}`,
-        );
+        console.log(formatIngestLine(r, path));
         // stderr, not stdout: a scheduled run greps its log for surprises, and
-        // "the fast path silently became the slow path" is one. The corpus is
-        // still fully embedded — the per-passage path degrades instead of
-        // throwing — so this is a warning, not a failure.
+        // "the fast path silently became the slow path" is one. Kept passages
+        // stay on their existing vector; passages the fallback wrote may be
+        // hash vectors until the next run. The per-passage path degrades
+        // instead of throwing — so this is a warning, not a failure.
         if (r.embedFallback) {
           console.error(
             `  [embed_fallback] batch embedder failed; fell back to per-passage embedding: ${r.embedFallback}`,
@@ -1117,9 +1163,9 @@ async function main(): Promise<void> {
         if (r.truncated) {
           const t = r.truncated;
           console.error(
-            `  [truncated] ${t.passages} passage(s) exceeded the embedder's ` +
-              `${t.limit}-token limit; ${t.tokensDropped} token(s) dropped, ` +
-              `longest input ${t.longest} tokens. Those passages are indexed ` +
+            `  [truncated] ${t.passages} passage(s) embedded this run exceeded ` +
+              `the embedder's ${t.limit}-token limit; ${t.tokensDropped} token(s) ` +
+              `dropped, longest input ${t.longest} tokens. They were indexed ` +
               `from their first ${t.limit} tokens only — split the notes if ` +
               `their tails need to be findable.`,
           );
@@ -1456,7 +1502,8 @@ async function main(): Promise<void> {
             console.log(`  not_found: ${f.refId}${minted}`);
             console.log(
               "    nothing is stored under this id — the cited passage left the corpus" +
-                " (the note shrank past this position, or its rows were replaced)." +
+                " (the note shrank past this position, its rows were replaced, or prune" +
+                " removed it — an excluded file's cited passage is logged as evidence_pruned)." +
                 // Only what is actually known. An earlier version said "that
                 // position no longer resolves", which is a claim about the
                 // corpus NOW and was demonstrably false: `chamber index` can
@@ -1577,7 +1624,17 @@ async function main(): Promise<void> {
       }
       const confirm = rest.includes("--confirm");
       const stale = findGoneDocuments(db);
-      if (stale.length === 0) {
+      // Still on disk, but a configured root's exclude list now covers it.
+      // Without this an exclude added after ingest steered only future walks,
+      // and the passages already written kept answering retrieval.
+      const goneFiles = new Set(stale.map((g) => g.file));
+      // Every excluded row, gone or not: a file excluded and then deleted —
+      // the natural privacy sequence — was filtered out here as merely gone,
+      // so its cited passage was kept and stayed searchable (round-5 review).
+      const allExcluded = findExcludedDocuments(db, loadedConfig!.ingest);
+      const excludedAllIds = new Set(allExcluded.flatMap((g) => g.ids));
+      const excluded = allExcluded.filter((g) => !goneFiles.has(g.file));
+      if (stale.length === 0 && excluded.length === 0) {
         // "Nothing to prune" is the same sentence whether every file is
         // present or no root could be read, and those are opposite states.
         // findGoneDocuments skips unreachable roots on purpose, so the
@@ -1612,33 +1669,96 @@ async function main(): Promise<void> {
         );
         break;
       }
-      const passages = stale.reduce((n, g) => n + g.passages, 0);
-      console.log(
-        `${passages} passage(s) in ${stale.length} file(s) no longer on disk:`,
+      const listFiles = (files: { file: string; passages: number }[]): void => {
+        for (const g of files.slice(0, 10)) {
+          console.log(`  ${g.file}  (${g.passages} passage(s))`);
+        }
+        if (files.length > 10) console.log(`  … and ${files.length - 10} more file(s)`);
+      };
+      // Row ids, fixed here, are what --confirm deletes: counting by file and
+      // deleting by path let the dry run say 1 and --confirm delete 2, because
+      // a path also names rows another root wrote (review, 2026-09-26).
+      const goneIds = documentIdsOfFiles(db, new Set(stale.map((g) => g.file)));
+      const excludedIds = new Set(
+        excluded.flatMap((g) => g.ids).filter((id) => !goneIds.has(id)),
       );
-      for (const g of stale.slice(0, 10)) {
-        console.log(`  ${g.file}  (${g.passages} passage(s))`);
+      const gonePinned = countPinned(db, [...goneIds].filter((id) => !excludedAllIds.has(id)));
+      const excludedPinned = countPinned(db, excludedAllIds);
+      if (stale.length > 0) {
+        console.log(`${goneIds.size} passage(s) in ${stale.length} file(s) no longer on disk:`);
+        listFiles(stale);
       }
-      if (stale.length > 10) console.log(`  … and ${stale.length - 10} more file(s)`);
+      if (excluded.length > 0) {
+        console.log(
+          `${excludedIds.size} passage(s) in ${excluded.length} file(s) now covered by an ingest root's exclude list:`,
+        );
+        listFiles(excluded);
+      }
+      // Said before anything is deleted, so the count the operator confirms
+      // is the count that goes. A cited passage is kept whatever the reason
+      // it was listed — but "kept" means different things for the two.
+      if (gonePinned > 0) {
+        console.log(
+          `  ${gonePinned} of the gone passage(s) are cited by a belief and will be kept — ` +
+            `verify reports them as gone rather than losing the evidence`,
+        );
+      }
+      if (excludedPinned > 0) {
+        // Deleted anyway: an exclude asks for the passage to go, and a kept
+        // cited one went on answering retrieval (owner decision, 2026-09-26).
+        // Named here, before anything is deleted, so the loss is chosen.
+        // Batched: one IN (...) over every id hit SQLite's variable limit
+        // past ~250k excluded rows (round-5 review).
+        const citingSet = new Set<string>();
+        const ids = [...excludedAllIds];
+        for (let i = 0; i < ids.length; i += 500) {
+          const batch = ids.slice(i, i + 500);
+          const rows = db
+            .prepare(
+              `SELECT DISTINCT belief_id AS b FROM belief_source WHERE ref_id IN (${batch.map(() => "?").join(",")})`,
+            )
+            .all(...batch) as { b: string }[];
+          for (const r of rows) citingSet.add(r.b);
+        }
+        const citing = [...citingSet].map((b) => ({ b }));
+        // "excluded" here includes files that are also gone — listed above
+        // under "no longer on disk" but removed as excluded (round-6 review:
+        // the two sections did not add up without saying so).
+        console.log(
+          `  ${excludedPinned} excluded passage(s) — counting any whose file is also gone — are cited by ` +
+            `${citing.length} belief(s) and will be deleted too; the audit log records each, and verify ` +
+            `will report those citations not_found:`,
+        );
+        for (const c of citing.slice(0, 10)) console.log(`    ${c.b}`);
+        if (citing.length > 10) console.log(`    … and ${citing.length - 10} more`);
+      }
+      const removable = goneIds.size + excludedIds.size - gonePinned;
 
       if (!confirm) {
         console.log(
-          `dry run — nothing deleted. Re-run with --confirm to remove these ${passages} passage(s).`,
+          removable > 0
+            ? `dry run — nothing deleted. Re-run with --confirm to remove these ${removable} passage(s).`
+            : `dry run — nothing deleted, and nothing listed is removable.`,
         );
         break;
       }
-      const removed = pruneGoneDocuments(db);
-      console.log(
-        `pruned ${removed.passages} passage(s) from ${removed.files} file(s)`,
-      );
-      if (removed.pinnedSkipped > 0) {
-        // Pins are evidence. A belief citing a passage whose file is gone
-        // still verifies against stored content, and deleting the row would
-        // turn a reported, recoverable state into an unrecoverable one.
+      const removed = pruneDocuments(db, new Set([...goneIds, ...excludedIds]), {
+        deletePinned: excludedAllIds,
+      });
+      // Pins whose rows were swept by an earlier re-ingest still name their
+      // file; an exclude means the name goes too (VIGIL EGRESS-002).
+      const forgotten = forgetExcludedPinPaths(db, loadedConfig!.ingest);
+      console.log(`pruned ${removed.passages} passage(s) from ${removed.files} file(s)`);
+      if (forgotten > 0) {
+        console.log(`  cleared the excluded file name from ${forgotten} citation(s)`);
+      }
+      if (removed.pinnedDeleted > 0) {
         console.log(
-          `kept ${removed.pinnedSkipped} passage(s) that a belief still cites — ` +
-            `verify reports them as gone rather than losing them`,
+          `  ${removed.pinnedDeleted} of them were cited — recorded as evidence_pruned in the audit log`,
         );
+      }
+      if (removed.pinnedSkipped > 0) {
+        console.log(`kept ${removed.pinnedSkipped} passage(s) of gone files that a belief still cites`);
       }
       break;
     }
@@ -1790,6 +1910,8 @@ async function main(): Promise<void> {
       );
       if (r.sandbox?.stdout) console.log(r.sandbox.stdout.trimEnd());
       if (r.sandbox?.stderr) console.error(r.sandbox.stderr.trimEnd());
+      // A refusal has no stdout or stderr; its reason, and the way out, is here.
+      if (r.sandbox?.error) console.error(r.sandbox.error);
       if (!r.sandbox?.ok) process.exitCode = 1;
       break;
     }
@@ -1828,6 +1950,7 @@ async function main(): Promise<void> {
       console.log(
         `sandbox ok=${result.sandbox.ok} backend=${result.sandbox.backend} hash=${result.sandbox.sourceHash.slice(0, 12)}…`,
       );
+      if (result.status === "rejected") process.exitCode = 1;
       break;
     }
     case "sandbox-test": {
@@ -1839,6 +1962,7 @@ async function main(): Promise<void> {
             backend: r.backend,
             exitCode: r.exitCode,
             stdout: r.stdout.trim(),
+            ...(r.error ? { error: r.error } : {}),
             ms: r.durationMs,
           },
           null,
@@ -2408,11 +2532,26 @@ async function main(): Promise<void> {
         process.exitCode = 1;
         break;
       }
-      let args = {};
-      if (rest[2]) {
-        try { args = JSON.parse(rest.slice(2).join(" ")); } catch { args = {}; }
+      let args: Record<string, unknown> = {};
+      if (rest[2] !== undefined) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rest.slice(2).join(" "));
+        } catch (err) {
+          console.error(
+            `invalid JSON arguments for mcp-call: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          process.exitCode = 1;
+          break;
+        }
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+          console.error("mcp-call arguments must be a JSON object");
+          process.exitCode = 1;
+          break;
+        }
+        args = parsed as Record<string, unknown>;
       }
-      const r = mcpGatedCall(db, url, tool, args as Record<string, unknown>);
+      const r = mcpGatedCall(db, url, tool, args);
       if (!r.ok) {
         console.error(r.reason);
         process.exitCode = 1;

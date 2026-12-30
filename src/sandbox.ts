@@ -4,7 +4,8 @@
  * Levels (best available):
  *   1. bwrap / docker if present
  *   2. subprocess with timeout, scrubbed env, temp cwd, no network env hints
- *   3. fail-closed if CHAMBER_SANDBOX_REQUIRED=1 and no isolation
+ *   3. fail-closed unless CHAMBER_SANDBOX_REQUIRED is set to an explicit
+ *      "off" (0, false, no, off) and no isolation is proven
  *
  * Tools never write to Chamber DB directly — stdout/stderr captured as evidence.
  */
@@ -12,11 +13,12 @@
 import { spawnSync } from "node:child_process";
 import {
   mkdtempSync,
+  realpathSync,
   writeFileSync,
   rmSync,
 } from "node:fs";
 import { join, dirname, resolve } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 
 export type SandboxBackend = "bwrap" | "docker" | "subprocess" | "none";
@@ -81,10 +83,42 @@ function which(bin: string): boolean {
 function runtimeBindFor(cmd: string): string[] {
   const resolved = absolutePathOf(cmd);
   if (!resolved) return [];
-  const prefix = resolve(dirname(resolved), "..");
+  let real: string;
+  try {
+    real = realpathSync(resolved);
+  } catch {
+    return [];
+  }
+  const prefix = resolve(dirname(real), "..");
   const segments = prefix.split("/").filter(Boolean);
   if (segments.length < 2) return [];
+  // Never bind a user home directory, any ancestor of $HOME, or ~/.local
+  // (where Chamber's own database lives).
+  let home: string;
+  try {
+    home = realpathSync(homedir());
+  } catch {
+    home = resolve(homedir());
+  }
+  if (
+    prefix === home ||
+    home.startsWith(`${prefix}/`) ||
+    prefix === resolve(home, ".local") ||
+    prefix === resolve(home, ".local", "share") ||
+    prefix === resolve(home, ".local", "share", "chamber") ||
+    (segments.length === 2 && (segments[0] === "home" || segments[0] === "Users"))
+  ) {
+    return [];
+  }
   return ["--ro-bind-try", prefix, prefix];
+}
+
+function runtimeCommandFor(runtime: SandboxRequest["runtime"]): string {
+  return runtime === "python"
+    ? "python3"
+    : runtime === "bash"
+      ? "bash"
+      : process.execPath;
 }
 
 function absolutePathOf(cmd: string): string | null {
@@ -105,18 +139,27 @@ function absolutePathOf(cmd: string): string | null {
 const ISOLATING_BACKENDS = new Set<SandboxBackend>(["bwrap"]);
 
 /**
- * Is isolation being demanded? Any value that is not an explicit "off" counts.
+ * Is isolation being demanded? Yes, unless the operator has said otherwise.
  *
- * Testing `=== "1"` made `CHAMBER_SANDBOX_REQUIRED=true` — and `yes`, and a
- * trailing newline from a shell heredoc — run unisolated while the operator who
- * set it believed the opposite. That is the worst direction for a typo to
- * resolve: the flag exists to be a promise, so an unrecognised spelling must
- * keep the promise, not silently drop it.
+ * Unset and empty mean required. So does every value that is not an explicit
+ * "off" (`0`, `false`, `no`, `off`, any case, surrounding space ignored).
+ *
+ * Two earlier mistakes are why. Testing `=== "1"` made
+ * `CHAMBER_SANDBOX_REQUIRED=true` — and `yes`, and a trailing newline from a
+ * shell heredoc — run unisolated while the operator who set it believed the
+ * opposite. Fixing that left the *unset* case open: the default was "run it
+ * anyway", so every install that never heard of the variable executed
+ * model-authored and vendor-supplied code with the user's full privileges. A
+ * default is the setting most installs run with. Opting out has to be a
+ * decision someone typed, not the absence of one.
  */
 function sandboxRequired(): boolean {
   const v = (process.env.CHAMBER_SANDBOX_REQUIRED ?? "").trim().toLowerCase();
-  return !(v === "" || v === "0" || v === "false" || v === "no" || v === "off");
+  return !(v === "0" || v === "false" || v === "no" || v === "off");
 }
+
+/** The way out, appended to every refusal that required isolation caused. */
+const SANDBOX_OPT_OUT = "Set CHAMBER_SANDBOX_REQUIRED=0 to run tool code without isolation.";
 
 /**
  * Source that reports whether the thing running it is actually confined.
@@ -173,7 +216,7 @@ const ISOLATION_PROBE_SOURCE = `
   console.log(JSON.stringify({ ran: true, reachedNet, read, confined: !reachedNet && !read }));
 `;
 
-let isolationProbeCache: { backend: SandboxBackend; ok: boolean } | null = null;
+const isolationProbeCache = new Map<string, boolean>();
 
 /**
  * Demonstrate that `backend` confines execution, instead of believing its name.
@@ -187,11 +230,18 @@ let isolationProbeCache: { backend: SandboxBackend; ok: boolean } | null = null;
  * back confined. A stub passes the payload through and the probe reports
  * escape; a broken or missing binary fails to run at all. Both refuse.
  *
- * Cached per process and per backend: this costs one spawn, and the answer
- * cannot change without the process's PATH or env changing under it.
+ * Cached per process, backend, runtime, and resolved runtime path so a later
+ * PATH change or different runtime bind is re-probed.
  */
-function isolationHolds(backend: SandboxBackend): boolean {
-  if (isolationProbeCache?.backend === backend) return isolationProbeCache.ok;
+function isolationHolds(
+  backend: SandboxBackend,
+  runtime: SandboxRequest["runtime"] = "node",
+): boolean {
+  const targetCmd = runtimeCommandFor(runtime);
+  const resolvedTarget = absolutePathOf(targetCmd) ?? targetCmd;
+  const cacheKey = `${backend}:${runtime}:${resolvedTarget}`;
+  const cached = isolationProbeCache.get(cacheKey);
+  if (cached !== undefined) return cached;
   // Fail-closed default: an unconfined verdict is the safe one if any path
   // below fails to assign.
   // eslint-disable-next-line no-useless-assignment
@@ -204,9 +254,10 @@ function isolationHolds(backend: SandboxBackend): boolean {
       source: ISOLATION_PROBE_SOURCE,
       timeoutMs: 10_000,
     };
+    const extraBinds = runtime === "node" ? [] : runtimeBindFor(targetCmd);
     // Call the backend runner directly. Routing through runInSandbox would
     // re-enter this check and recurse.
-    const r = backend === "bwrap" ? runBwrap(req, dir, script) : null;
+    const r = backend === "bwrap" ? runBwrap(req, dir, script, extraBinds) : null;
     ok = !!r?.ok && r.stdout.includes('"confined":true');
   } catch {
     ok = false;
@@ -217,13 +268,13 @@ function isolationHolds(backend: SandboxBackend): boolean {
       /* ignore */
     }
   }
-  isolationProbeCache = { backend, ok };
+  isolationProbeCache.set(cacheKey, ok);
   return ok;
 }
 
 /** Test seam: drop the memoised probe result. */
 export function resetIsolationProbe(): void {
-  isolationProbeCache = null;
+  isolationProbeCache.clear();
 }
 
 export function detectSandboxBackend(): SandboxBackend {
@@ -313,15 +364,11 @@ function runBwrap(
   req: SandboxRequest,
   dir: string,
   script: string,
+  extraBinds: string[] = [],
 ): Omit<SandboxResult, "backend" | "sourceHash" | "workDir"> {
   const timeoutMs = req.timeoutMs ?? 5_000;
   const maxOut = req.maxOutputBytes ?? 64_000;
-  const cmd =
-    req.runtime === "python"
-      ? "python3"
-      : req.runtime === "bash"
-        ? "bash"
-        : process.execPath;
+  const cmd = runtimeCommandFor(req.runtime);
   const innerArgs =
     req.runtime === "node"
       ? [cmd, "--experimental-strip-types", script, ...(req.args ?? [])]
@@ -376,6 +423,7 @@ function runBwrap(
     "/lib64",
     "/lib64",
     ...runtimeBind,
+    ...extraBinds,
     "--dev",
     "/dev",
     "--proc",
@@ -388,6 +436,20 @@ function runBwrap(
     "--chdir",
     dir,
     "--unshare-net",
+    // The rest of the namespaces the payload does not need to share. Without
+    // --unshare-pid the payload's /proc listed every process on the host, with
+    // each one's command line, and could signal any process of the same user.
+    // --unshare-ipc hides the host's SysV/POSIX IPC objects. --unshare-uts
+    // gives the payload its own UTS namespace, so it cannot change the host's
+    // hostname or domain name (the name it reads is unchanged).
+    // --new-session starts a new terminal session, so a payload cannot
+    // push keystrokes into the controlling terminal (TIOCSTI). Namespace flags
+    // are not mount operations: they take effect before any of the mounts
+    // above, so `--proc /proc` already mounts the new pid namespace's view.
+    "--unshare-pid",
+    "--unshare-ipc",
+    "--unshare-uts",
+    "--new-session",
     "--die-with-parent",
     ...innerArgs,
   ];
@@ -422,10 +484,12 @@ export function runInSandbox(req: SandboxRequest): SandboxResult {
         ? null
         : !ISOLATING_BACKENDS.has(backend)
           ? `sandbox required but ${backend} does not isolate ` +
-            `(isolating backends: ${[...ISOLATING_BACKENDS].join(", ")})`
-          : !isolationHolds(backend)
+            `(isolating backends: ${[...ISOLATING_BACKENDS].join(", ")}). ` +
+            SANDBOX_OPT_OUT
+          : !isolationHolds(backend, req.runtime)
             ? `sandbox required and ${backend} was selected, but it did not ` +
-              `confine a probe — treating the name as unproven`
+              `confine a probe — treating the name as unproven. ` +
+              SANDBOX_OPT_OUT
             : null;
   if (refusal) {
     return {
